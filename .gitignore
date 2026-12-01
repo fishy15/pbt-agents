@@ -8,3 +8,6 @@ wheels/
 
 # Virtual environments
 .venv
+
+# Sample runs
+data/runs/

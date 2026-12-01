@@ -38,8 +38,10 @@ const DEFAULT_IMPLEMENTERS = [
   { name: 'optimized', instructions: 'Write an efficient implementation (good asymptotic complexity, idiomatic Python, no unnecessary copies).' },
 ]
 
+// An odd number of property sets (at least 3) lets the precondition vote reach a majority; with two, a tie counts as "valid".
 const DEFAULT_PROPERTY_SETS = [
   { name: 'spec-valid', instructions: 'Generate inputs that are typical and fully inside the spec. The precondition should be as exact as the spec allows.' },
+  { name: 'varied', instructions: 'Generate a wide variety of inputs inside the spec: a mix of tiny, medium and larger sizes, random values and structure, not hand-picked cases. The precondition should be as exact as the spec allows.' },
   { name: 'edge-cases', instructions: 'Bias the generator toward boundary inputs: empty, singleton, duplicates, extreme and negative values, and the boundaries of any ranges the spec mentions. Stay inside the spec: the precondition must still reject anything the spec rules out.' },
 ]
 

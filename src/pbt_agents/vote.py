@@ -346,7 +346,7 @@ def main() -> None:
     ap.add_argument("--mutants", default="data/humanevalplus_mutants.jsonl")
     ap.add_argument("--tau", type=float, default=0.5, help="required lead of the top witness output over the runner-up")
     ap.add_argument("--labels", default="data/labels.json", help="saved human answers (read and updated)")
-    ap.add_argument("--out", help="write one JSON record per failing input here")
+    ap.add_argument("--out", help="write the voting records (one per failing call, one per failing property run) here")
     ap.add_argument("--no-ask", action="store_true", help="never prompt; undecided inputs stay pending")
     a = ap.parse_args()
     tasks = json.loads(Path(a.witnesses).read_text())
@@ -364,7 +364,7 @@ def main() -> None:
     if a.out:
         Path(a.out).write_text("".join(json.dumps(r) + "\n" for r in recs))
     print(summarize(recs))
-    pend = [r for r in recs if r["decision"] == "pending"]
+    pend = [r for r in recs if r.get("decision") == "pending"]
     if pend:
         print(f"\n{len(pend)} inputs need a human answer: rerun in a terminal, or add them to {a.labels} as "
               '{"<task_id>|<input_repr>": {"y_star": "<one of the witness output reprs>"} or {"reject": true}}')

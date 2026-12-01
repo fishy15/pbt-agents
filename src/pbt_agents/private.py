@@ -11,6 +11,7 @@ Only trusted, non-agent code reads it: the harness (to sanity-check the canonica
 (to label a canonical failure) and `repair evaluate` (to score repairs against the held-out original).
 
     uv run python -m pbt_agents.private split [data/humanevalplus_mutants.jsonl]
+    uv run python -m pbt_agents.private status        # is the private file there? (prints no content)
 
 `mutate` calls split itself. Splitting an already-split file does nothing.
 `.claude/settings.json` also denies the agents read access to the private directory and to the places
@@ -59,6 +60,10 @@ def load_canonical() -> dict[str, str]:
 
 def main() -> None:
     args = sys.argv[1:]
+    if args and args[0] == "status":   # existence only; never prints any content
+        n = len(load_full())
+        print(f"private canonical file: {'present, %d mutants' % n if n else 'MISSING'}")
+        return
     if not args or args[0] != "split":
         sys.exit(__doc__)
     path = Path(args[1] if len(args) > 1 else "data/humanevalplus_mutants.jsonl")

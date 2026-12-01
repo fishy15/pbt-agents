@@ -1,4 +1,4 @@
-"""Repair programs that the vote found to be wrong (their output differs from y*).
+"""Repair what the vote found wrong: programs, properties and property sets.
 
 `vote.py` labels a failing program "bug" when, on a legitimate input, its output differs from the
 intended output y*. This module turns those labels into repair jobs, checks proposed repairs in the
@@ -595,7 +595,7 @@ def evaluate(jobs: dict, repairs: list[dict], mutants: list[dict], workers: int 
         r = check_property(job, task, rep["code"])
         rec = {"id": job["id"], "task_id": job["task_id"], "target": "property", "cases_fixed": sum(c["ok"] for c in r["cases"]),
                "cases_total": len(r["cases"]), "bugs_still_caught": sum(m["caught"] for m in r["regress"]),
-               "bugs_total": len(r["regress"]), "witness_failures": len(r["witness_failures"]),
+               "bugs_total": len(r["regress"]), "witness_failures": len(r["witness_failures"]), "checks_pass": r["ok"],
                "code": rep["code"], "notes": rep.get("notes", "")}
         pr = [{"name": job["property"], "code": rep["code"]}]
         old = [{"name": job["property"], "code": job["code"]}]
@@ -622,7 +622,7 @@ def evaluate(jobs: dict, repairs: list[dict], mutants: list[dict], workers: int 
                "cases_fixed": sum(c["ok"] for c in r["cases"]), "cases_total": len(r["cases"]),
                "invalid_generated": r.get("invalid_generated"), "accept_rate": r.get("accept_rate"),
                "bugs_still_caught": sum(m["caught"] for m in r["regress"]), "bugs_total": len(r["regress"]),
-               "code": rep["code"], "notes": rep.get("notes", "")}
+               "checks_pass": r["ok"], "code": rep["code"], "notes": rep.get("notes", "")}
 
         def failing(src, ps):
             rows = harness.check_candidate(src, job["entry_point"], [ps], task["properties"], [], 100, 120)
@@ -649,7 +649,7 @@ def evaluate(jobs: dict, repairs: list[dict], mutants: list[dict], workers: int 
             return one_generator(job, task, rep)
         r = check(job, task, rep["code"])
         rec = {"id": job["id"], "task_id": job["task_id"], "target": "program", "kind": job["kind"], "cases_fixed": r["cases_ok"],
-               "cases_total": len(r["cases"]), "props_failing": sorted({f"{p['propset']}/{p['property']}" for p in r["props_failed"]}),
+               "cases_total": len(r["cases"]), "checks_pass": r["ok"], "props_failing": sorted({f"{p['propset']}/{p['property']}" for p in r["props_failed"]}),
                "code": rep["code"], "notes": rep.get("notes", "")}
         if job["kind"] == "mutant" and job["task_id"] in canon:
             v = agrees_with_canonical(rep["code"], canon[job["task_id"]], task, job["entry_point"])
