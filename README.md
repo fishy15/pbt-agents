@@ -63,6 +63,8 @@ To see where a run stands or to print its report again:
 ```bash
 uv run python -m pbt_agents.pipeline status data/runs/sample10
 uv run python -m pbt_agents.pipeline report data/runs/sample10
+uv run python -m pbt_agents.pipeline cost data/runs/sample10     # tokens, agents, seconds per chunk, from the saved workflow runs (writes chunk-NN/cost.json)
+uv run python -m pbt_agents.pipeline stats data/runs/sample10    # rates with confidence intervals, probe errors, and the cost per mutant
 ```
 
 ### Running the loop by hand

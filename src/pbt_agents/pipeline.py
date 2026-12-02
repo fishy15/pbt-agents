@@ -32,12 +32,15 @@ on any program (pass), when failures remain but nothing can be repaired (stuck),
     uv run python -m pbt_agents.pipeline ids     CHUNK_DIR|JOBS.json                # args for the repair workflow
     uv run python -m pbt_agents.pipeline adopt   CHUNK_DIR                          # make passing repairs current
     uv run python -m pbt_agents.pipeline report  RUN                                # summary over all chunks
+    uv run python -m pbt_agents.pipeline stats   RUN [--json F]                     # rates with confidence intervals
+    uv run python -m pbt_agents.pipeline cost    RUN [--sessions DIR ...]           # write chunk-NN/cost.json from the workflow runs
 """
 from __future__ import annotations
 
 import argparse
 import json
 import random
+import re
 import shutil
 import sys
 from collections import defaultdict
@@ -635,12 +638,76 @@ def stats(a) -> None:
               + (", ".join(f"{k}={v}" for k, v in out["loop"]["failing_programs_at_each_iteration"].items()) or "none"))
         print(f"  chunk end states: {dict(S['end_states'])}; repairs adopted {S['adopted']}, not adopted {S['not_adopted']}")
     print("\n## cost")
-    print("  " + ("not recorded (put a cost.json with tokens/agents/seconds in a chunk directory to include it)"
+    print("  " + ("not recorded (run `pipeline cost RUN` to write chunk-NN/cost.json)"
                   if out["cost"] == "not recorded" else json.dumps(out["cost"])))
+    c = out["cost"]
+    if c != "not recorded" and c.get("tokens"):
+        rates = [("mutant", n), ("confirmed-buggy mutant", S["confirmed"]),
+                 ("program repair that agrees with the canonical solution", S["program_repaired_of_confirmed"])]
+        print("  tokens per " + "; per ".join(f"{k}: {c['tokens'] / m:,.0f}" for k, m in rates if m))
     print("\nnot computed: baselines, model/effort ablations, per-mutation-type breakdown, variance across seeds")
     if a.json:
         _write(a.json, out)
         print(f"-> {a.json}")
+
+
+# --------------------------------------------------------------------------- cost
+
+def _workflow_files(dirs: list[Path]) -> list[Path]:
+    """Claude Code saves every workflow run as <session>/workflows/wf_*.json under ~/.claude/projects/<project>/."""
+    out = []
+    for d in dirs:
+        out += sorted(d.glob("*/workflows/wf_*.json")) + sorted(d.glob("workflows/wf_*.json"))
+    return out
+
+
+def _workflow_chunk(w: dict, chunks: dict[str, tuple[Path, set[str]]], run: Path) -> Path | None:
+    """The chunk a workflow run belongs to: repairs name their jobs file; witnesses get exactly the chunk's tasks."""
+    args = w.get("args") or {}
+    jobs = args.get("jobsPath")
+    if jobs:
+        for parent in Path(jobs).resolve().parents:
+            if parent.parent == run.resolve() and parent.name in chunks:
+                return chunks[parent.name][0]
+        return None
+    tasks = args.get("tasks")
+    if isinstance(tasks, str):
+        tasks = _json(Path(tasks), [])
+    ids = {t.get("id") for t in tasks or [] if isinstance(t, dict)}
+    return next((d for d, tids in chunks.values() if ids and ids == tids), None)
+
+
+def cost(a) -> None:
+    """Write RUN/chunk-NN/cost.json (flat numbers, summed by `stats`) from the workflow runs Claude Code saved."""
+    run = Path(a.run)
+    chunks = {d.name: (d, {t["id"] for t in _json(d / "tasks.json", [])}) for d in _run_chunks(run)}
+    dirs = [Path(x).expanduser() for x in a.sessions] or \
+        [Path.home() / ".claude" / "projects" / re.sub(r"[^A-Za-z0-9]", "-", str(Path.cwd()))]
+    files = _workflow_files(dirs)
+    if not files:
+        sys.exit(f"no workflow runs found under {', '.join(map(str, dirs))} (use --sessions DIR)")
+    per: dict[Path, dict[str, float]] = defaultdict(lambda: defaultdict(float))
+    seen = 0
+    for f in files:
+        w = _json(f, {})
+        d = _workflow_chunk(w, chunks, run)
+        if d is None:
+            continue
+        seen += 1
+        c, name = per[d], w.get("workflowName", "workflow")
+        for key, v in (("tokens", w.get("totalTokens", 0)), ("agents", w.get("agentCount", 0)),
+                       ("seconds", round(w.get("durationMs", 0) / 1000)), ("workflows", 1)):
+            c[key] += v
+            c[f"{name}_{key}"] += v
+        if w.get("status") != "completed":
+            c["workflows_not_completed"] += 1
+    print(f"{seen} of {len(files)} workflow run(s) belong to {run}")
+    for d in sorted(per):
+        _write(d / "cost.json", dict(per[d]))
+        c = per[d]
+        print(f"  {d.name}: {c['tokens']:,.0f} tokens, {c['agents']:.0f} agents, {c['seconds']:.0f} s in {c['workflows']:.0f} workflow(s) -> {d / 'cost.json'}")
+    for name in sorted(set(chunks) - {d.name for d in per}):
+        print(f"  {name}: no workflow run found")
 
 
 # --------------------------------------------------------------------------- CLI
@@ -668,11 +735,13 @@ def main() -> None:
     p = sub.add_parser("revote"); p.add_argument("chunk"); p.add_argument("--tau", type=float, default=0.5)
     p = sub.add_parser("adopt", help="make the repairs that passed their checks current; closes the iteration"); p.add_argument("chunk")
     p = sub.add_parser("report"); p.add_argument("run")
+    p = sub.add_parser("cost", help="write chunk-NN/cost.json from the workflow runs Claude Code saved (tokens, agents, seconds)")
+    p.add_argument("run"); p.add_argument("--sessions", nargs="*", default=[], help="directories holding session folders (default: this project's)")
     p = sub.add_parser("stats", help="rates with confidence intervals for a run (both layouts)")
     p.add_argument("run"); p.add_argument("--json", help="also write the numbers here")
     a = ap.parse_args()
     {"prepare": prepare, "status": status, "result": result, "test": test, "ids": ids, "pending": pending, "label": label,
-     "revote": revote, "adopt": adopt, "report": report, "stats": stats}[a.cmd](a)
+     "revote": revote, "adopt": adopt, "report": report, "stats": stats, "cost": cost}[a.cmd](a)
 
 
 if __name__ == "__main__":
