@@ -488,6 +488,155 @@ def report(a) -> None:
     print(f"files: {run}/chunk-*/ (current/, verdict_log.json, iter-*/)")
 
 
+# --------------------------------------------------------------------------- stats
+
+def wilson(k: int, n: int, z: float = 1.96) -> tuple[float, float]:
+    """95% Wilson score interval for k successes out of n."""
+    if n == 0:
+        return (0.0, 0.0)
+    p = k / n
+    den = 1 + z * z / n
+    mid = (p + z * z / (2 * n)) / den
+    half = z * ((p * (1 - p) / n + z * z / (4 * n * n)) ** 0.5) / den
+    return (max(0.0, mid - half), min(1.0, mid + half))
+
+
+def _rate(k: int, n: int) -> dict:
+    lo, hi = wilson(k, n)
+    return {"k": k, "n": n, "rate": (k / n if n else None), "ci95": [round(lo, 4), round(hi, 4)]}
+
+
+def _fmt(r: dict) -> str:
+    if not r["n"]:
+        return f"{r['k']}/{r['n']} (n/a)"
+    return f"{r['k']}/{r['n']} ({100 * r['rate']:.1f}%, 95% CI {100 * r['ci95'][0]:.1f}-{100 * r['ci95'][1]:.1f}%)"
+
+
+def _chunk_files(d: Path) -> dict:
+    """The results of one chunk, whichever layout it is in: first-pass harness, votes, scored repairs, state per iteration."""
+    its = _iters(d)
+    exists = lambda p: _jsonl(p) if p.exists() else []
+    if _is_one_pass(d):
+        return {"layout": "one-pass", "first": exists(d / "harness.jsonl"), "votes": exists(d / "votes.jsonl"),
+                "scored": exists(d / "scored.jsonl") + exists(d / "scored.tests.jsonl"), "states": [], "adopted": []}
+    return {"layout": "loop", "first": exists(its[0] / "harness.jsonl") if its else [],
+            "votes": sum((exists(i / "votes.jsonl") for i in its), []),
+            "scored": sum((exists(i / "scored.jsonl") for i in its), []),
+            "states": [(i.name, (_json(i / "state.json") or {})) for i in its],
+            "adopted": [(_json(i / "adopted.json") or {}) for i in its]}
+
+
+def compute_stats(run: Path) -> dict:
+    chunks = _run_chunks(run)
+    S = {"chunks": len(chunks), "layouts": defaultdict(int), "mutants": 0, "first_failed": 0, "confirmed": 0,
+         "sole_catcher": 0, "canon_runs": 0, "canon_failed": 0, "canon_tasks_failing": set(),
+         "decisions": defaultdict(int), "verdicts": defaultdict(int),
+         "repair": defaultdict(lambda: defaultdict(int)), "caught_before": 0, "caught_after": 0, "caught_total": 0,
+         "log_violations": 0, "not_adopted": 0, "adopted": 0, "convergence": defaultdict(lambda: [0, 0]),
+         "end_states": defaultdict(int), "program_repaired_of_confirmed": 0, "cost": defaultdict(float), "cost_chunks": 0}
+    for d in chunks:
+        f = _chunk_files(d)
+        S["layouts"][f["layout"]] += 1
+        mutants = [m["id"] for m in _jsonl(d / "mutants.jsonl")]
+        S["mutants"] += len(mutants)
+        catchers = defaultdict(set)
+        for r in f["first"]:
+            if r["kind"] == "canonical":
+                S["canon_runs"] += 1
+                if r["status"] == "failed":
+                    S["canon_failed"] += 1
+                    S["canon_tasks_failing"].add(r["task_id"])
+            elif r["status"] == "failed":
+                catchers[r["candidate"]].add((r["propset"], r["property"]))
+        S["first_failed"] += sum(m in catchers for m in mutants)
+        S["sole_catcher"] += sum(len(catchers[m]) == 1 for m in mutants)
+        confirmed = set()
+        for r in f["votes"]:
+            if r.get("type") == "row":
+                S["verdicts"][r["verdict"]] += 1
+                if r["verdict"] == "bug":
+                    confirmed.add(r["candidate"])
+            elif r.get("type") == "call":
+                S["decisions"][r.get("decision")] += 1
+        S["confirmed"] += len(confirmed & set(mutants))
+        prog = {}
+        for r in f["scored"]:
+            S["repair"][r.get("target", "?")][r["verdict"]] += 1
+            S["log_violations"] += r.get("log_violations") or 0
+            if r.get("target") in ("property", "generator"):
+                S["caught_before"] += r.get("mutants_caught_before", 0)
+                S["caught_after"] += r.get("mutants_caught_after", 0)
+                S["caught_total"] += r.get("mutants_total", 0)
+            if r.get("target") == "program" and r["verdict"] == "repaired":
+                prog[r["id"]] = r
+        S["program_repaired_of_confirmed"] += len(set(prog) & confirmed)
+        for i, (name, st) in enumerate(f["states"]):
+            S["convergence"][i][0] += len(st.get("failing_programs", []))
+            S["convergence"][i][1] += 1
+        for ad in f["adopted"]:
+            S["adopted"] += len(ad.get("programs", [])) + len(ad.get("properties", [])) + len(ad.get("property_sets", []))
+            S["not_adopted"] += len(ad.get("not_adopted", []))
+        if f["states"]:
+            S["end_states"][f["states"][-1][1].get("state", "?")] += 1
+        cost = _json(d / "cost.json")
+        if cost:
+            S["cost_chunks"] += 1
+            for k, v in cost.items():
+                S["cost"][k] += v
+    return S
+
+
+def stats(a) -> None:
+    run = Path(a.run)
+    S = compute_stats(run)
+    n = S["mutants"]
+    out = {"run": str(run), "chunks": S["chunks"], "layouts": dict(S["layouts"]), "mutants": n,
+           "detection": {"failed_a_property_first_pass": _rate(S["first_failed"], n),
+                         "confirmed_buggy_by_vote": _rate(S["confirmed"], n),
+                         "caught_by_exactly_one_property": _rate(S["sole_catcher"], n),
+                         "canonical_runs_failing_a_property": _rate(S["canon_failed"], S["canon_runs"]),
+                         "canonical_tasks_failing_a_property": sorted(S["canon_tasks_failing"])},
+           "vote": {"run_verdicts": dict(S["verdicts"]), "input_decisions": dict(S["decisions"])},
+           "repair": {t: dict(v) for t, v in S["repair"].items()},
+           "program_repaired_of_confirmed_buggy": _rate(S["program_repaired_of_confirmed"], S["confirmed"]),
+           "test_repairs": {"mutants_caught_before": S["caught_before"], "mutants_caught_after": S["caught_after"],
+                            "of": S["caught_total"], "log_violations": S["log_violations"]},
+           "loop": {"failing_programs_at_each_iteration": {f"iter-{i:02d}": v[0] for i, v in sorted(S["convergence"].items())},
+                    "chunk_end_states": dict(S["end_states"]), "adopted": S["adopted"], "not_adopted": S["not_adopted"]},
+           "cost": ({k: v for k, v in S["cost"].items()} | {"chunks_with_cost": S["cost_chunks"]}) if S["cost_chunks"] else "not recorded"}
+    print(f"# pbt-repair stats for {run}: {n} mutants in {S['chunks']} chunk(s) ({dict(S['layouts'])})")
+    print("\n## detection")
+    for k in ("failed_a_property_first_pass", "confirmed_buggy_by_vote", "caught_by_exactly_one_property",
+              "canonical_runs_failing_a_property"):
+        print(f"  {k.replace('_', ' ')}: {_fmt(out['detection'][k])}")
+    if S["canon_tasks_failing"]:
+        print(f"  tasks with a canonical failure: {', '.join(sorted(S['canon_tasks_failing']))}")
+    print("\n## vote")
+    print(f"  run verdicts: {dict(S['verdicts'])}\n  input decisions: {dict(S['decisions'])}")
+    print("\n## repair")
+    for t, v in S["repair"].items():
+        tot = sum(v.values())
+        print(f"  {t}: {tot} scored; " + "; ".join(f"{k} {_fmt(_rate(c, tot))}" for k, c in sorted(v.items())))
+    print(f"  confirmed-buggy mutants with a program repair that agrees with the canonical solution: "
+          f"{_fmt(out['program_repaired_of_confirmed_buggy'])}")
+    tr = out["test_repairs"]
+    if tr["of"]:
+        print(f"  test repairs: mutants caught {tr['mutants_caught_before']} -> {tr['mutants_caught_after']} of {tr['of']}; "
+              f"log violations {tr['log_violations']}")
+    if S["layouts"].get("loop"):
+        print("\n## loop")
+        print("  programs failing a property at the start of each iteration: "
+              + (", ".join(f"{k}={v}" for k, v in out["loop"]["failing_programs_at_each_iteration"].items()) or "none"))
+        print(f"  chunk end states: {dict(S['end_states'])}; repairs adopted {S['adopted']}, not adopted {S['not_adopted']}")
+    print("\n## cost")
+    print("  " + ("not recorded (put a cost.json with tokens/agents/seconds in a chunk directory to include it)"
+                  if out["cost"] == "not recorded" else json.dumps(out["cost"])))
+    print("\nnot computed: baselines, model/effort ablations, per-mutation-type breakdown, variance across seeds")
+    if a.json:
+        _write(a.json, out)
+        print(f"-> {a.json}")
+
+
 # --------------------------------------------------------------------------- CLI
 
 def main() -> None:
@@ -513,9 +662,11 @@ def main() -> None:
     p = sub.add_parser("revote"); p.add_argument("chunk"); p.add_argument("--tau", type=float, default=0.5)
     p = sub.add_parser("adopt", help="make the repairs that passed their checks current; closes the iteration"); p.add_argument("chunk")
     p = sub.add_parser("report"); p.add_argument("run")
+    p = sub.add_parser("stats", help="rates with confidence intervals for a run (both layouts)")
+    p.add_argument("run"); p.add_argument("--json", help="also write the numbers here")
     a = ap.parse_args()
     {"prepare": prepare, "status": status, "result": result, "test": test, "ids": ids, "pending": pending, "label": label,
-     "revote": revote, "adopt": adopt, "report": report}[a.cmd](a)
+     "revote": revote, "adopt": adopt, "report": report, "stats": stats}[a.cmd](a)
 
 
 if __name__ == "__main__":
