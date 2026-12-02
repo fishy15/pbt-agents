@@ -89,9 +89,18 @@ pipe test $C                    # next iteration; repeat until LOOP says pass or
 pipe report data/runs/myrun
 ```
 
+### Versions
+
+| Version | Commit | What it does |
+|---|---|---|
+| Current | `a2584bb` and later on `main` | The repair loop, the verdict log, and witness property sets voting on outputs |
+| Previous | `89be7d6` | One pass: witnesses, harness and vote, one round of repairs, scoring |
+
+`git log --oneline` lists both. To get the current version, check out `main` (`git checkout main && git pull`). To get the previous one, use the worktree below, or `git checkout 89be7d6` for a quick look; that leaves you on a detached HEAD, and `git checkout main` returns you.
+
 ### The previous version: one pass, no repair loop
 
-Before the repair loop and the verdict log were added (commit `89be7d6`), the pipeline made one pass: generate the witnesses, run the properties, vote, repair once, and score the repairs. Nothing was re-tested and no verdicts carried over. There are two ways to run it.
+Before the repair loop and the verdict log were added in `a2584bb`, the pipeline (commit `89be7d6`) made one pass: generate the witnesses, run the properties, vote, repair once, and score the repairs. Nothing was re-tested and no verdicts carried over. There are two ways to run it.
 
 **With the current code, one pass by hand.** The tools still work outside the loop. The vote uses the current method, so witness property sets also vote on outputs.
 
