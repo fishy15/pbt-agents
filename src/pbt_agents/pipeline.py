@@ -215,7 +215,7 @@ def _vote_log_jobs(d: Path, it: Path, tests: list[dict], programs: list[dict], r
             "ask": f"{len(pend)} input(s) need a human answer (pending / label / revote), then repair",
             "repair": f"repair {len(jobs['jobs'])} program(s), {len(jobs['property_jobs'])} propert(y/ies), "
                       f"{len(jobs['generator_jobs'])} property set(s) (ids -> repair workflow -> repair evaluate -> adopt)",
-            "stuck": f"{len(mut_fail)} program(s) still fail but nothing can be repaired (unresolved or dismissed runs only)"}[state]
+            "stuck": f"{len(mut_fail)} program(s) still fail but nothing can be repaired (unresolved, probe_error or dismissed runs only)"}[state]
     print(f"\nLOOP {it.name}: {state}: {what}" + (f"; note: {len(canon_fail)} canonical failure(s), see harness summary" if canon_fail else ""))
 
 
@@ -530,7 +530,7 @@ def compute_stats(run: Path) -> dict:
     chunks = _run_chunks(run)
     S = {"chunks": len(chunks), "layouts": defaultdict(int), "mutants": 0, "first_failed": 0, "confirmed": 0,
          "sole_catcher": 0, "canon_runs": 0, "canon_failed": 0, "canon_tasks_failing": set(),
-         "decisions": defaultdict(int), "verdicts": defaultdict(int),
+         "decisions": defaultdict(int), "verdicts": defaultdict(int), "probe_errors": [],
          "repair": defaultdict(lambda: defaultdict(int)), "caught_before": 0, "caught_after": 0, "caught_total": 0,
          "log_violations": 0, "not_adopted": 0, "adopted": 0, "convergence": defaultdict(lambda: [0, 0]),
          "end_states": defaultdict(int), "program_repaired_of_confirmed": 0, "cost": defaultdict(float), "cost_chunks": 0}
@@ -558,6 +558,9 @@ def compute_stats(run: Path) -> dict:
                     confirmed.add(r["candidate"])
             elif r.get("type") == "call":
                 S["decisions"][r.get("decision")] += 1
+                if r.get("decision") == "error":
+                    e = r.get("error") or {}
+                    S["probe_errors"].append(f"{r['task_id']} {r['input_repr'][:60]}: {e.get('cause', 'cause not recorded')}")
         S["confirmed"] += len(confirmed & set(mutants))
         prog = {}
         for r in f["scored"]:
@@ -596,7 +599,8 @@ def stats(a) -> None:
                          "caught_by_exactly_one_property": _rate(S["sole_catcher"], n),
                          "canonical_runs_failing_a_property": _rate(S["canon_failed"], S["canon_runs"]),
                          "canonical_tasks_failing_a_property": sorted(S["canon_tasks_failing"])},
-           "vote": {"run_verdicts": dict(S["verdicts"]), "input_decisions": dict(S["decisions"])},
+           "vote": {"run_verdicts": dict(S["verdicts"]), "input_decisions": dict(S["decisions"]),
+                    "probe_errors": S["probe_errors"]},
            "repair": {t: dict(v) for t, v in S["repair"].items()},
            "program_repaired_of_confirmed_buggy": _rate(S["program_repaired_of_confirmed"], S["confirmed"]),
            "test_repairs": {"mutants_caught_before": S["caught_before"], "mutants_caught_after": S["caught_after"],
@@ -613,6 +617,8 @@ def stats(a) -> None:
         print(f"  tasks with a canonical failure: {', '.join(sorted(S['canon_tasks_failing']))}")
     print("\n## vote")
     print(f"  run verdicts: {dict(S['verdicts'])}\n  input decisions: {dict(S['decisions'])}")
+    for e in S["probe_errors"]:
+        print(f"  probe error: {e}")
     print("\n## repair")
     for t, v in S["repair"].items():
         tot = sum(v.values())

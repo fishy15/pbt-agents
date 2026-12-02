@@ -30,7 +30,9 @@ input through) and nothing else is judged. Otherwise every call of the failing r
 gets one verdict: "bug" if some call returned something
 other than y* (the program is wrong), "property_wrong" if every call was valid and returned y* yet the
 property raised (the property is wrong), "dismissed" if a call was an invalid input (the property built
-one), "unresolved" if some call has no y* (pending a human answer).
+one), "unresolved" if some call has no y* (pending a human answer), "probe_error" if the sandbox
+could not evaluate some call (timeout, crash, unparsable output; retried once, the cause is kept in
+the call record's "error"). A probe_error is never put to the user.
 
     uv run python -m pbt_agents.vote WITNESSES.json HARNESS_ROWS.jsonl [--tau 0.5]
         [--mutants data/humanevalplus_mutants.jsonl] [--labels data/labels.json] [--out votes.jsonl]
@@ -365,13 +367,20 @@ def vote(tasks: list[dict], rows: list[dict], mutants: list[dict], tau: float = 
                              for p in t["propertySets"]],
                 "witnesses": [{"name": w["name"], "code": w["code"]} for w in t.get("implementations") or []],
                 "candidates": [{"id": c, "code": src[c]} for c in sorted(e["cands"])]}
-        res = run_code(_SCRIPT.replace("__DATA__", repr(json.dumps(data))), timeout=timeout)
-        try:
-            info = json.loads(res["stdout"].strip().splitlines()[-1])
-        except (IndexError, ValueError):
-            return item, None
-        info["args_repr"] = rep
-        return item, info
+        err = None
+        for attempt in (1, 2):   # a sandbox failure is retried once before it is recorded
+            res = run_code(_SCRIPT.replace("__DATA__", repr(json.dumps(data))), timeout=timeout)
+            try:
+                info = json.loads(res["stdout"].strip().splitlines()[-1])
+            except (IndexError, ValueError):
+                err = {"cause": ("timeout" if res.get("timed_out") else "crash" if res.get("exit_code") else "unparsable output"),
+                       "exit_code": res.get("exit_code"), "timed_out": res.get("timed_out"), "duration": res.get("duration"),
+                       "attempts": attempt, "stderr_tail": (res.get("stderr") or "").strip()[-300:],
+                       "stdout_tail": (res.get("stdout") or "").strip()[-200:]}
+                continue
+            info["args_repr"] = rep
+            return item, info
+        return item, err
 
     items = [(k, v) for k, v in inputs.items() if k[0] in tmap and all(c in src for c in v["cands"])]
     with ThreadPoolExecutor(max(1, workers)) as ex:
@@ -382,8 +391,8 @@ def vote(tasks: list[dict], rows: list[dict], mutants: list[dict], tau: float = 
         (tid, rep), e = item
         rec = {"type": "call", "task_id": tid, "input": rep[:300], "input_repr": rep, "tau": tau,
                "candidates": sorted(e["cands"])}
-        if info is None:
-            out.append({**rec, "decision": "error", "y_star": None}); continue
+        if "cause" in info:   # the probe failed: keep why, and never ask the user about it
+            out.append({**rec, "decision": "error", "y_star": None, "error": info}); continue
         d = decide(info, tau)
         rec.update({k: d[k] for k in ("pre_accept", "pre_total", "voters") if k in d}, margin=d.get("margin"))
         rec["witness_outputs"] = {g["repr"]: g["members"] for g in info["groups"]}   # includes program-only outputs ([])
@@ -422,6 +431,7 @@ def vote(tasks: list[dict], rows: list[dict], mutants: list[dict], tau: float = 
         out.append(rec)
     # One verdict per failing property run, from the verdicts of the calls it made:
     #   bug             some call returned something other than y*            -> the program is wrong
+    #   probe_error     no bug found but the sandbox could not evaluate some call (cause in the call record)
     #   unresolved      no bug found but some call has no y*
     #   dismissed       no bug found but some call was an invalid input        -> the property built an invalid input
     #   property_wrong  every call was valid and returned y*, yet the property raised -> the property is wrong
@@ -430,6 +440,7 @@ def vote(tasks: list[dict], rows: list[dict], mutants: list[dict], tau: float = 
                     "pre_accept": sum(p["accept"] for p in pre), "pre_total": len(pre),
                     "accepting": [p["name"] for p in pre if p["accept"]], "rejecting": [p["name"] for p in pre if not p["accept"]]})
     by_call = {(r["task_id"], r["input_repr"]): r for r in out if r.get("verdicts")}
+    errored = {(r["task_id"], r["input_repr"]) for r in out if r.get("decision") == "error"}
     for r in failed:
         if r["task_id"] not in tmap:
             continue
@@ -442,9 +453,11 @@ def vote(tasks: list[dict], rows: list[dict], mutants: list[dict], tau: float = 
         calls = []
         for rep in _calls(r):
             v = (by_call.get((r["task_id"], rep)) or {}).get("verdicts", {}).get(r["candidate"])
-            calls.append({"input": rep[:300], "input_repr": rep, "verdict": v["verdict"] if v else "unresolved"})
+            calls.append({"input": rep[:300], "input_repr": rep,
+                          "verdict": v["verdict"] if v else "probe_error" if (r["task_id"], rep) in errored else "unresolved"})
         kinds = {c["verdict"] for c in calls}
-        verdict = ("bug" if "bug" in kinds else "unresolved" if "unresolved" in kinds or not kinds
+        verdict = ("bug" if "bug" in kinds else "probe_error" if "probe_error" in kinds
+                   else "unresolved" if "unresolved" in kinds or not kinds
                    else "dismissed" if "dismissed" in kinds else "property_wrong")
         out.append({"type": "row", "task_id": r["task_id"], "candidate": r["candidate"], "propset": r["propset"],
                     "property": r["property"], "input_repr": r.get("input_repr"), "verdict": verdict, "calls": calls})
@@ -465,7 +478,7 @@ def summarize(recs: list[dict]) -> str:
         by[r["decision"]] += 1
     lines.append("decisions: " + ", ".join(f"{k}={v}" for k, v in sorted(by.items())))
     lines.append(f"failing property runs: {len(rows)}")
-    for k in ("bug", "property_wrong", "generator_wrong", "dismissed", "unresolved"):
+    for k in ("bug", "property_wrong", "generator_wrong", "dismissed", "unresolved", "probe_error"):
         sel = [r for r in rows if r["verdict"] == k]
         if sel:
             names = sorted({r["candidate"] if k == "bug" else f"{r['task_id']}::{r['generator']}" if k == "generator_wrong"
@@ -473,6 +486,11 @@ def summarize(recs: list[dict]) -> str:
             what = ("programs" if k == "bug" else "properties" if k == "property_wrong"
                     else "property sets" if k == "generator_wrong" else "candidate/property pairs")
             lines.append(f"  {k}: {len(sel)} runs; {len(names)} {what}, e.g. {', '.join(names[:8])}")
+    for r in calls:
+        if r["decision"] == "error":
+            e = r.get("error") or {}
+            lines.append(f"  probe error on {r['task_id']} {r['input_repr'][:60]}: {e.get('cause', '?')} "
+                         f"(exit {e.get('exit_code')}, {e.get('attempts', '?')} attempts)")
     lines.append(f"candidates with a confirmed bug: {len({r['candidate'] for r in rows if r['verdict'] == 'bug'})}")
     return "\n".join(lines)
 

@@ -74,9 +74,9 @@ PIPE result <output-file> --out C/witnesses.json
 
 Repeat until a `LOOP` line says the chunk is done (`pass`, `stuck`, or budget reached):
 
-1. **Test.** `PIPE test C [--tau T] [--examples N] [--max-iters K]`. It runs the current shared properties on the current programs (and the canonical solution as a sanity check) in the sandbox, votes on every failing input, records the verdicts in `C/verdict_log.json`, writes repair jobs that carry the log, and ends with a `LOOP iter-NN: <state>` line. Read the summary: canonical solutions failing a property (should be 0; if not, say which and why it matters), errors, uncaught programs, the vote summary (`bug`, `property_wrong`, `generator_wrong`, `dismissed`, `unresolved`) and the log growth.
+1. **Test.** `PIPE test C [--tau T] [--examples N] [--max-iters K]`. It runs the current shared properties on the current programs (and the canonical solution as a sanity check) in the sandbox, votes on every failing input, records the verdicts in `C/verdict_log.json`, writes repair jobs that carry the log, and ends with a `LOOP iter-NN: <state>` line. Read the summary: canonical solutions failing a property (should be 0; if not, say which and why it matters), errors, uncaught programs, the vote summary (`bug`, `property_wrong`, `generator_wrong`, `dismissed`, `unresolved`, `probe_error`) and the log growth.
    - `pass`: no property fails on any program. The chunk is done.
-   - `stuck`: programs still fail but nothing can be repaired (only unresolved or dismissed runs). The chunk is done; report why.
+   - `stuck`: programs still fail but nothing can be repaired (only unresolved, probe_error or dismissed runs). The chunk is done; report why.
    - `ask`: go to step 2.
    - `repair`: go to step 3.
    - `budget reached`: the chunk is done; report what is still failing.
