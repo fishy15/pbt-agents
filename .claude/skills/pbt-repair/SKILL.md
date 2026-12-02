@@ -1,6 +1,6 @@
 ---
 name: pbt-repair
-description: Run the whole pbt-agents pipeline end to end on a set of buggy HumanEval+ mutants - generate witnesses and property-based tests, then run the repair loop (test, vote on failing inputs, repair what the vote found wrong - programs, properties, property sets - under the verdict log, adopt, retest) and score the repairs. Use when the user asks to run the pipeline, the repair process, the repair loop, or "the whole system" on some mutants (ids, tasks, a file of ids, or a random sample).
+description: Run the whole pbt-agents pipeline end to end on a set of buggy programs (HumanEval+ mutants or HumanEvalPack's human-written bugs) - generate witnesses and property-based tests, then run the repair loop (test, vote on failing inputs, repair what the vote found wrong - programs, properties, property sets - under the verdict log, adopt, retest) and score the repairs. Use when the user asks to run the pipeline, the repair process, the repair loop, or "the whole system" on some mutants (ids, tasks, a file of ids, or a random sample).
 ---
 
 # pbt-repair: mutants -> tests -> (test -> vote -> repair -> adopt)* -> report
@@ -24,6 +24,7 @@ Options (all optional; an option given here is used as is and not asked about ag
 | `max-rounds` | 4 | check-and-revise rounds per repair agent (`args.maxRounds` of `repair.js`) |
 | `examples` | 200 | Hypothesis examples per property (`test --examples`) |
 | `chunk-size` | 20 | tasks per chunk (`prepare --chunk-size`) |
+| `source` | `humanevalplus` | bug source: `humanevalplus` (generated mutants) or `humanevalpack` (HumanEvalPack's human-written bugs); `prepare --source`. A run holds one source; with `source=humanevalpack` the default workdir is `data/runs/humanevalpack/<name>` |
 | `workdir` | `data/runs/<name>` | where the run lives |
 | `pilot` | on if more than 3 chunks | `pilot=yes` runs only the first chunk, `pilot=no` runs all |
 | `test-repair` | yes | `test-repair=no` leaves wrong properties / property sets alone (drop `propertyIds` / `generatorIds` from the repair workflow args) |
@@ -43,7 +44,7 @@ All commands run from the project root. `PIPE` below means `uv run python -m pbt
 ## 0. Preflight
 
 - `docker info >/dev/null 2>&1 && docker image inspect pbt-sandbox >/dev/null 2>&1` must succeed.
-- `data/humanevalplus_mutants.jsonl` must exist and hold no canonical solutions. If it does not exist, tell the user to run `uv run python -m pbt_agents.mutate`. If `prepare` below complains that it still holds canonical solutions, run `uv run python -m pbt_agents.private split`.
+- The source's public file must exist and hold no canonical solutions: `data/humanevalplus_mutants.jsonl` (tell the user to run `uv run python -m pbt_agents.mutate` if missing) or, for `source=humanevalpack`, `data/humanevalpack_bugs.jsonl` (`uv run python -m pbt_agents.humanevalpack`). If `prepare` below complains that it still holds canonical solutions, run `uv run python -m pbt_agents.private split --source <source>`.
 - Run `uv run python -m pbt_agents.private status` (it prints only whether the private file is there, never its content; do not `ls` or open the private path yourself, the permission rules block it). If missing, tell the user the held-out scoring and canonical sanity checks will be skipped and ask whether to continue.
 
 ## 1. Plan and get approval
@@ -51,7 +52,7 @@ All commands run from the project root. `PIPE` below means `uv run python -m pbt
 Pick a work directory that is new for this run: `workdir=` if given, otherwise `data/runs/<short-descriptive-name>-<today's date>` (check with `ls data/runs` that it does not exist). One directory holds one run: its chunk directories contain that run's results, so never reuse a name for a different selection. If the directory already exists, run `PIPE status RUN` and offer to resume it; `prepare` itself refuses to overwrite a different selection (and does nothing for an identical one). Use `--force` only if the user says to throw the old run away.
 
 ```
-PIPE prepare RUN --ids ... | --tasks ... | --ids-file F | --sample N [--seed S] [--chunk-size K]
+PIPE prepare RUN [--source humanevalplus|humanevalpack] --ids ... | --tasks ... | --ids-file F | --sample N [--seed S] [--chunk-size K]
 ```
 
 It prints the mutants, tasks, chunks and an upper bound on agents. Then ask the user (AskUserQuestion), in one call, only about options they did not already give:

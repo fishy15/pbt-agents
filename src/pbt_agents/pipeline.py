@@ -46,7 +46,8 @@ import sys
 from collections import defaultdict
 from pathlib import Path
 
-PUBLIC = "data/humanevalplus_mutants.jsonl"
+from pbt_agents import private
+
 WITNESS_BATCH, WITNESS_AGENTS_PER_BATCH = 5, 8   # witnesses.js defaults: 3 implementers + 3 property sets + 1 properties + 1 cross-check
 MAX_ITERS = 3
 
@@ -83,6 +84,13 @@ def _run_chunks(run: Path) -> list[Path]:
     return chunks
 
 
+def _run_source(run: Path) -> str:
+    """The bug source a run was prepared from (runs made before sources existed hold humanevalplus mutants)."""
+    run = Path(run)
+    plan = _json(run / "plan.json") or _json(run.parent / "plan.json")   # a chunk dir has the plan one level up
+    return plan.get("source", private.DEFAULT_SOURCE) if isinstance(plan, dict) else private.DEFAULT_SOURCE
+
+
 def _iters(d: Path) -> list[Path]:
     return sorted(p for p in d.glob("iter-*") if p.is_dir())
 
@@ -97,9 +105,12 @@ def _latest(d: Path) -> Path:
 # --------------------------------------------------------------------------- prepare
 
 def prepare(a) -> None:
-    rows = _jsonl(a.mutants)
+    path = a.mutants or private.public_path(a.source)
+    rows = _jsonl(path)
+    if rows and private.source_of_rows(rows) != a.source:
+        sys.exit(f"{path} holds {private.source_of_rows(rows)} rows, not {a.source}: pass the matching --source")
     if rows and "canonical_solution" in rows[0]:
-        sys.exit(f"{a.mutants} still holds canonical solutions: run `uv run python -m pbt_agents.private split` first")
+        sys.exit(f"{path} still holds canonical solutions: run `uv run python -m pbt_agents.private split --source {a.source}` first")
     ids = set(a.ids or [])
     if a.ids_file:
         ids |= set(Path(a.ids_file).read_text().split())
@@ -121,6 +132,9 @@ def prepare(a) -> None:
     chosen = sorted(r["id"] for r in sel)
     if (run / "plan.json").exists():
         old = json.loads((run / "plan.json").read_text())
+        if old.get("source", private.DEFAULT_SOURCE) != a.source and not a.force:
+            sys.exit(f"{run} holds a {old.get('source', private.DEFAULT_SOURCE)} run; a {a.source} run needs its own work directory "
+                     f"(e.g. {private.SOURCES[a.source]['runs']}/NAME)")
         if old.get("mutant_ids") == chosen and old.get("chunk_size") == a.chunk_size:
             print(f"{run} already holds exactly this selection: nothing changed, resume with `status`")
             return
@@ -138,9 +152,10 @@ def prepare(a) -> None:
         _write_jsonl(d / "mutants.jsonl", ms)
         (d / "tasks.json").write_text(json.dumps([{"id": t, "prompt": by_task[t][0]["prompt"], "entry_point": by_task[t][0]["entry_point"]} for t in part]))
         plan.append({"chunk": d.name, "tasks": len(part), "mutants": len(ms)})
-    (run / "plan.json").write_text(json.dumps({"mutant_ids": chosen, "chunk_size": a.chunk_size, "chunks": plan}, indent=1))
+    (run / "plan.json").write_text(json.dumps({"source": a.source, "mutant_ids": chosen, "chunk_size": a.chunk_size, "chunks": plan}, indent=1))
     n_t, n_m = len(tids), len(sel)
     wit = sum(-(-c["tasks"] // WITNESS_BATCH) * WITNESS_AGENTS_PER_BATCH for c in plan)
+    print(f"source: {a.source}")
     print(f"{n_m} mutants over {n_t} tasks -> {len(plan)} chunks of up to {a.chunk_size} tasks in {run}/")
     for c in plan:
         print(f"  {c['chunk']}: {c['tasks']} tasks, {c['mutants']} mutants")
@@ -425,7 +440,7 @@ def report(a) -> None:
     from pbt_agents import verdict_log as VL
     run = Path(a.run)
     chunks = _run_chunks(run)
-    print(f"# pbt-repair report for {run}")
+    print(f"# pbt-repair report for {run}\nsource: {_run_source(run)}")
     tot = defaultdict(int)
     for d in chunks:
         its = _iters(d)
@@ -536,7 +551,7 @@ def compute_stats(run: Path) -> dict:
          "decisions": defaultdict(int), "verdicts": defaultdict(int), "probe_errors": [],
          "repair": defaultdict(lambda: defaultdict(int)), "caught_before": 0, "caught_after": 0, "caught_total": 0,
          "log_violations": 0, "not_adopted": 0, "adopted": 0, "convergence": defaultdict(lambda: [0, 0]),
-         "end_states": defaultdict(int), "program_repaired_of_confirmed": 0, "cost": defaultdict(float), "cost_chunks": 0}
+         "end_states": defaultdict(int), "program_repaired_of_confirmed": 0, "cost": defaultdict(float), "cost_chunks": 0, "dataset_tests": [0, 0]}
     for d in chunks:
         f = _chunk_files(d)
         S["layouts"][f["layout"]] += 1
@@ -573,6 +588,9 @@ def compute_stats(run: Path) -> dict:
                 S["caught_before"] += r.get("mutants_caught_before", 0)
                 S["caught_after"] += r.get("mutants_caught_after", 0)
                 S["caught_total"] += r.get("mutants_total", 0)
+            if r.get("target") == "program" and "dataset_tests_pass" in r:   # sources that carry the benchmark's own tests
+                S["dataset_tests"][0] += bool(r["dataset_tests_pass"])
+                S["dataset_tests"][1] += 1
             if r.get("target") == "program" and r["verdict"] == "repaired":
                 prog[r["id"]] = r
         S["program_repaired_of_confirmed"] += len(set(prog) & confirmed)
@@ -596,7 +614,7 @@ def stats(a) -> None:
     run = Path(a.run)
     S = compute_stats(run)
     n = S["mutants"]
-    out = {"run": str(run), "chunks": S["chunks"], "layouts": dict(S["layouts"]), "mutants": n,
+    out = {"run": str(run), "source": _run_source(run), "chunks": S["chunks"], "layouts": dict(S["layouts"]), "mutants": n,
            "detection": {"failed_a_property_first_pass": _rate(S["first_failed"], n),
                          "confirmed_buggy_by_vote": _rate(S["confirmed"], n),
                          "caught_by_exactly_one_property": _rate(S["sole_catcher"], n),
@@ -606,12 +624,13 @@ def stats(a) -> None:
                     "probe_errors": S["probe_errors"]},
            "repair": {t: dict(v) for t, v in S["repair"].items()},
            "program_repaired_of_confirmed_buggy": _rate(S["program_repaired_of_confirmed"], S["confirmed"]),
+           "program_repairs_passing_dataset_tests": _rate(*S["dataset_tests"]) if S["dataset_tests"][1] else "not available for this source",
            "test_repairs": {"mutants_caught_before": S["caught_before"], "mutants_caught_after": S["caught_after"],
                             "of": S["caught_total"], "log_violations": S["log_violations"]},
            "loop": {"failing_programs_at_each_iteration": {f"iter-{i:02d}": v[0] for i, v in sorted(S["convergence"].items())},
                     "chunk_end_states": dict(S["end_states"]), "adopted": S["adopted"], "not_adopted": S["not_adopted"]},
            "cost": ({k: v for k, v in S["cost"].items()} | {"chunks_with_cost": S["cost_chunks"]}) if S["cost_chunks"] else "not recorded"}
-    print(f"# pbt-repair stats for {run}: {n} mutants in {S['chunks']} chunk(s) ({dict(S['layouts'])})")
+    print(f"# pbt-repair stats for {run}\nsource: {out['source']}\n{n} mutants in {S['chunks']} chunk(s) ({dict(S['layouts'])})")
     print("\n## detection")
     for k in ("failed_a_property_first_pass", "confirmed_buggy_by_vote", "caught_by_exactly_one_property",
               "canonical_runs_failing_a_property"):
@@ -628,6 +647,8 @@ def stats(a) -> None:
         print(f"  {t}: {tot} scored; " + "; ".join(f"{k} {_fmt(_rate(c, tot))}" for k, c in sorted(v.items())))
     print(f"  confirmed-buggy mutants with a program repair that agrees with the canonical solution: "
           f"{_fmt(out['program_repaired_of_confirmed_buggy'])}")
+    if S["dataset_tests"][1]:
+        print(f"  program repairs that pass the benchmark's own tests: {_fmt(out['program_repairs_passing_dataset_tests'])}")
     tr = out["test_repairs"]
     if tr["of"]:
         print(f"  test repairs: mutants caught {tr['mutants_caught_before']} -> {tr['mutants_caught_after']} of {tr['of']}; "
@@ -716,7 +737,9 @@ def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
     p = sub.add_parser("prepare", help="select mutants and split them into chunks of tasks")
-    p.add_argument("run"); p.add_argument("--mutants", default=PUBLIC)
+    p.add_argument("run", help=f"work directory; keep each source in its own, e.g. {private.SOURCES['humanevalpack']['runs']}/NAME")
+    p.add_argument("--source", default=private.DEFAULT_SOURCE, choices=list(private.SOURCES), help="bug source (default humanevalplus)")
+    p.add_argument("--mutants", help="public bugs file (default: the source's own)")
     p.add_argument("--ids", nargs="*"); p.add_argument("--ids-file"); p.add_argument("--tasks", nargs="*", help="all mutants of these task ids")
     p.add_argument("--sample", type=int, help="random sample of this many of the selected mutants"); p.add_argument("--seed", type=int, default=0)
     p.add_argument("--chunk-size", type=int, default=20, help="tasks per chunk")

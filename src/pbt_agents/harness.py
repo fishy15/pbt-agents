@@ -25,7 +25,7 @@ Outcome per (candidate, property set, property):
 The canonical solution should pass everything: a failure there points at a wrong property, a
 wrong precondition, or a wrong generator.
 
-    uv run python -m pbt_agents.harness WITNESSES.json [--mutants data/humanevalplus_mutants.jsonl]
+    uv run python -m pbt_agents.harness WITNESSES.json [--source humanevalplus|humanevalpack] [--mutants FILE]
         [--out results.jsonl] [--examples 200] [--timeout 120]
         [--tau 0.5] [--labels data/labels.json] [--votes-out votes.jsonl] [--no-ask] [--no-vote]
         [--jobs-out repair_jobs.json]
@@ -249,7 +249,7 @@ def run(tasks: list[dict], mutants: list[dict], examples: int = 200, timeout: fl
     by_task = defaultdict(list)
     for m in mutants:
         by_task[m["task_id"]].append(m)
-    canon = private.load_canonical()
+    canon = private.load_canonical(private.source_of_rows(mutants))   # the source's own canonical solutions
     jobs = []  # (task, candidate id, kind, source)
     for t in tasks:
         if not t.get("properties") or not t.get("propertySets"):
@@ -299,7 +299,7 @@ def summarize(rows: list[dict]) -> str:
             per[(r["task_id"], r["property"])].add(r["candidate"])
     n_mut = defaultdict(int)
     for c in cands:
-        n_mut[c.rsplit("/mut", 1)[0]] += 1
+        n_mut[private.task_of(c)] += 1
     for (task, prop), ks in sorted(per.items()):
         lines.append(f"  {task} {prop}: catches {len(ks)} of {n_mut[task]}")
     survivors = sorted(set(cands) - caught)
@@ -311,7 +311,8 @@ def summarize(rows: list[dict]) -> str:
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("witnesses", help="workflow output JSON (list of tasks)")
-    ap.add_argument("--mutants", default="data/humanevalplus_mutants.jsonl")
+    ap.add_argument("--source", default=private.DEFAULT_SOURCE, choices=list(private.SOURCES), help="bug source (default humanevalplus)")
+    ap.add_argument("--mutants", help="public bugs file (default: the source's own)")
     ap.add_argument("--out", help="write one JSON row per (candidate, property set, property) here")
     ap.add_argument("--examples", type=int, default=200)
     ap.add_argument("--timeout", type=float, default=120, help="sandbox timeout per candidate (seconds)")
@@ -323,7 +324,7 @@ def main() -> None:
     ap.add_argument("--no-ask", action="store_true", help="never prompt; undecided inputs stay pending")
     a = ap.parse_args()
     tasks = json.loads(Path(a.witnesses).read_text())
-    mutants = [json.loads(l) for l in Path(a.mutants).read_text().splitlines() if l.strip()]
+    mutants = [json.loads(l) for l in Path(a.mutants or private.public_path(a.source)).read_text().splitlines() if l.strip()]
     try:
         rows = run(tasks, mutants, a.examples, a.timeout)
     except SandboxUnavailable as e:

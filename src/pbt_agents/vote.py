@@ -35,7 +35,7 @@ could not evaluate some call (timeout, crash, unparsable output; retried once, t
 the call record's "error"). A probe_error is never put to the user.
 
     uv run python -m pbt_agents.vote WITNESSES.json HARNESS_ROWS.jsonl [--tau 0.5]
-        [--mutants data/humanevalplus_mutants.jsonl] [--labels data/labels.json] [--out votes.jsonl]
+        [--source humanevalplus|humanevalpack] [--mutants FILE] [--labels data/labels.json] [--out votes.jsonl]
 
 HARNESS_ROWS.jsonl is the harness `--out` file (it must contain `input_repr`).
 """
@@ -321,7 +321,7 @@ def vote(tasks: list[dict], rows: list[dict], mutants: list[dict], tau: float = 
     """-> one record per distinct (task, failing input), with the decision, y* and per-candidate verdicts."""
     labels = labels if labels is not None else {}
     tmap = {t["id"]: t for t in tasks}
-    src = dict(private.load_canonical())   # trusted code only: agents never get this
+    src = dict(private.load_canonical(private.source_of_rows(mutants)))   # trusted code only: agents never get this
     prompt_of = {}
     for m in mutants:
         prompt_of[m["task_id"]] = m["prompt"]
@@ -499,7 +499,8 @@ def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("witnesses", help="workflow output JSON (list of tasks)")
     ap.add_argument("rows", help="harness --out JSONL")
-    ap.add_argument("--mutants", default="data/humanevalplus_mutants.jsonl")
+    ap.add_argument("--source", default=private.DEFAULT_SOURCE, choices=list(private.SOURCES), help="bug source (default humanevalplus)")
+    ap.add_argument("--mutants", help="public bugs file (default: the source's own)")
     ap.add_argument("--tau", type=float, default=0.5, help="required lead of the top witness output over the runner-up")
     ap.add_argument("--labels", default="data/labels.json", help="saved human answers (read and updated)")
     ap.add_argument("--out", help="write the voting records (one per failing call, one per failing property run) here")
@@ -507,7 +508,7 @@ def main() -> None:
     a = ap.parse_args()
     tasks = json.loads(Path(a.witnesses).read_text())
     rows = [json.loads(l) for l in Path(a.rows).read_text().splitlines() if l.strip()]
-    mutants = [json.loads(l) for l in Path(a.mutants).read_text().splitlines() if l.strip()]
+    mutants = [json.loads(l) for l in Path(a.mutants or private.public_path(a.source)).read_text().splitlines() if l.strip()]
     lp = Path(a.labels)
     labels = json.loads(lp.read_text()) if lp.exists() else {}
     try:

@@ -5,6 +5,7 @@
       "Read(~/.cache/huggingface/**)",
       "Read(**/evalplus/**)",
       "Bash(*pbt-agents/mutants_full*)",
+      "Bash(*pbt-agents/humanevalpack_full*)",
       "Bash(*PBT_PRIVATE_DIR*)",
       "Bash(*.cache/pbt-agents*)",
       "Bash(*.cache/huggingface*)"

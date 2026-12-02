@@ -5,6 +5,7 @@ AI Disclosure: Most of the code and documentation in this repository was AI-gene
 ## Docs
 
 - [docs/MUTATE.md](docs/MUTATE.md): how the dataset of subtly incorrect HumanEval+ solutions is generated, and which mutation types it covers.
+- [docs/HUMANEVALPACK.md](docs/HUMANEVALPACK.md): the second bug source (HumanEvalPack's human-written buggy solutions) and how it is kept separate from the mutants.
 - [docs/SANDBOX.md](docs/SANDBOX.md): Docker-based service for running generated code safely.
 - `.claude/workflows/witnesses.js`: subagent workflow that generates witness implementations, witness property sets (precondition, generator and their own properties) and one shared set of properties over a list of tasks.
 - `src/pbt_agents/harness.py`: runs the shared properties as Hypothesis tests on the canonical solution and each mutant (inside the sandbox); on a failure it runs the witnesses on the failing input to help debug.
@@ -23,10 +24,16 @@ brew install uv                              # or: curl -LsSf https://astral.sh/
 uv sync                                      # installs Python 3.13 and the dependencies into .venv
 docker build -t pbt-sandbox docker/sandbox   # the sandbox image (start Docker first)
 uv run python -m pbt_agents.mutate           # ~5 min: downloads HumanEval+, builds the mutants, writes the private canonical file
-uv run python -m pbt_agents.private status   # should print: present, 469 mutants
+uv run python -m pbt_agents.private status   # humanevalplus should be present with 469 rows
 ```
 
 `mutate` rewrites `data/humanevalplus_mutants.jsonl`; with the default seed the file comes out identical to the committed one (`git diff data/` is empty). The canonical solutions go to `~/.cache/pbt-agents/mutants_full.jsonl`, outside the project. Without that file the harness skips its canonical sanity check and `repair evaluate` cannot score repairs against the canonical solution.
+
+The second bug source, the human-written bugs of HumanEvalPack, is built separately and kept apart from the mutants (own public file, private file, ids and run directories, see [docs/HUMANEVALPACK.md](docs/HUMANEVALPACK.md)):
+
+```bash
+uv run python -m pbt_agents.humanevalpack    # writes data/humanevalpack_bugs.jsonl; `private status` then shows 161 rows for humanevalpack
+```
 
 Check that the sandbox works:
 
@@ -73,7 +80,7 @@ The skill drives these commands. You can run the deterministic steps yourself, b
 
 ```bash
 pipe() { uv run python -m pbt_agents.pipeline "$@"; }
-pipe prepare data/runs/myrun --tasks HumanEval/12      # or --ids ... | --sample N --seed S
+pipe prepare data/runs/myrun --tasks HumanEval/12      # or --ids ... | --sample N --seed S; add --source humanevalpack (and a data/runs/humanevalpack/ directory) for HumanEvalPack
 C=data/runs/myrun/chunk-00
 # run .claude/workflows/witnesses.js on $C/tasks.json, then:
 pipe result <workflow output file> --out $C/witnesses.json

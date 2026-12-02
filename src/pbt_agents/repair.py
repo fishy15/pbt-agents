@@ -378,7 +378,7 @@ def _generator_jobs(tmap: dict, votes: list[dict], info: dict) -> list[dict]:
         cur = next((p for p in sets if p["name"] == name), None)
         if cur is None:
             continue
-        prompt = next((i[0] for k, i in info.items() if k.startswith(tid + "/mut")), "")
+        prompt = next((i[0] for k, i in info.items() if private.task_of(k) == tid), "")
         out.append({"id": f"{tid}::propset:{name}", "target": "generator", "task_id": tid, "propset": name,
                     "entry_point": tmap[tid]["entry_point"], "prompt": prompt,
                     "precondition": cur["precondition"], "generator": cur["generator"],
@@ -418,7 +418,7 @@ def _property_jobs(tmap: dict, votes: list[dict], info: dict) -> list[dict]:
         cur = next((p for p in tmap[tid].get("properties") or [] if p["name"] == prop), None)
         if cur is None or not cs:
             continue
-        prompt = next((i[0] for k, i in info.items() if k.startswith(tid + "/mut")), "")
+        prompt = next((i[0] for k, i in info.items() if private.task_of(k) == tid), "")
         out.append({"id": f"{tid}::{prop}", "target": "property", "task_id": tid, "property": prop,
                     "entry_point": tmap[tid]["entry_point"], "prompt": prompt, "code": cur["code"],
                     "cases": cs, "must_still_fail": bugs.get((tid, prop), [])})
@@ -699,6 +699,11 @@ def agrees_with_canonical(code: str, reference: str, task: dict, entry_point: st
     return out if isinstance(out, dict) else {"checked": 0, "mismatches": [], "error": (res["stderr"] or res["stdout"]).strip()[-300:]}
 
 
+def passes_dataset_tests(code: str, test: str, entry_point: str, timeout: float = 60) -> bool:
+    """Does the full module `code` pass the benchmark's own `check(candidate)` tests (HumanEvalPack's `test` field)?"""
+    return run_code(f"{code}\n\n{test}\n\ncheck({entry_point})\n", timeout=timeout)["exit_code"] == 0
+
+
 def log_violations(r: dict) -> int:
     """How many verdict-log constraints a check result breaks (0 when the job had no log)."""
     return (sum(not c["ok"] for c in (r.get("log") or []) + (r.get("log_cases") or [])
@@ -707,7 +712,9 @@ def log_violations(r: dict) -> int:
 
 
 def evaluate(jobs: dict, repairs: list[dict], mutants: list[dict], workers: int = MAX_CONCURRENT) -> list[dict]:
-    canon = private.load_canonical()
+    source = private.source_of_rows(mutants)
+    canon = private.load_canonical(source)   # the source's own canonical solutions
+    dataset_tests = {r["task_id"]: r["test"] for r in private.load_full(source) if r.get("test")}   # extra score where the source has one
     by_id = {j["id"]: j for j in jobs["jobs"] + jobs.get("property_jobs", []) + jobs.get("generator_jobs", [])}
     by_task = defaultdict(list)
     for m in mutants:
@@ -776,6 +783,8 @@ def evaluate(jobs: dict, repairs: list[dict], mutants: list[dict], workers: int 
         if job["kind"] == "mutant" and job["task_id"] in canon:
             v = agrees_with_canonical(rep["code"], canon[job["task_id"]], task, job["entry_point"])
             rec["canonical_checked"], rec["canonical_mismatches"] = v["checked"], v["mismatches"]
+        if job["kind"] == "mutant" and job["task_id"] in dataset_tests:
+            rec["dataset_tests_pass"] = passes_dataset_tests(rep["code"], dataset_tests[job["task_id"]], job["entry_point"])
         rec["verdict"] = ("repaired" if r["ok"] and not rec.get("canonical_mismatches")
                           else "plausible_only" if r["ok"] else "failed")
         return rec
@@ -813,7 +822,8 @@ def main() -> None:
     sub = ap.add_subparsers(dest="cmd", required=True)
     p = sub.add_parser("jobs", help="build repair jobs from the vote results")
     p.add_argument("witnesses"); p.add_argument("votes", help="vote records JSONL (harness --votes-out)")
-    p.add_argument("--mutants", default="data/humanevalplus_mutants.jsonl"); p.add_argument("--out", default="data/repair_jobs.json")
+    p.add_argument("--source", default=private.DEFAULT_SOURCE, choices=list(private.SOURCES)); p.add_argument("--mutants", help="default: the source's own public file")
+    p.add_argument("--out", default="data/repair_jobs.json")
     p.add_argument("--log", help="verdict log (pbt_agents.verdict_log) whose constraints the jobs must respect")
     p = sub.add_parser("show", help="print what a repair agent works from")
     p.add_argument("jobs"); p.add_argument("id")
@@ -822,7 +832,8 @@ def main() -> None:
     p.add_argument("--examples", type=int, default=100)
     p = sub.add_parser("evaluate", help="score finished repairs (also compares with the canonical solution)")
     p.add_argument("jobs"); p.add_argument("repairs", help="JSON: [{id, code}] or {results: [...]}")
-    p.add_argument("--mutants", default="data/humanevalplus_mutants.jsonl"); p.add_argument("--out")
+    p.add_argument("--source", default=private.DEFAULT_SOURCE, choices=list(private.SOURCES)); p.add_argument("--mutants", help="default: the source's own public file")
+    p.add_argument("--out")
     a = ap.parse_args()
 
     def lines(path):
@@ -830,7 +841,7 @@ def main() -> None:
 
     if a.cmd == "jobs":
         from pbt_agents import verdict_log as VL
-        jobs = make_jobs(json.loads(Path(a.witnesses).read_text()), lines(a.votes), lines(a.mutants),
+        jobs = make_jobs(json.loads(Path(a.witnesses).read_text()), lines(a.votes), lines(a.mutants or private.public_path(a.source)),
                          VL.load(a.log) if a.log else None)
         Path(a.out).parent.mkdir(parents=True, exist_ok=True)
         Path(a.out).write_text(json.dumps(jobs, indent=1))
@@ -858,7 +869,7 @@ def main() -> None:
         else:
             reps = json.loads(Path(a.repairs).read_text())
             reps = reps.get("results", reps) if isinstance(reps, dict) else reps
-            recs = evaluate(jobs, reps, lines(a.mutants))
+            recs = evaluate(jobs, reps, lines(a.mutants or private.public_path(a.source)))
             if a.out:
                 Path(a.out).write_text("".join(json.dumps(r) + "\n" for r in recs))
             print(summarize(recs))
