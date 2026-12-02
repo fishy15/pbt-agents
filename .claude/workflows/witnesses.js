@@ -1,6 +1,6 @@
 export const meta = {
   name: 'witnesses',
-  description: 'Over a list of tasks, generate witness implementations, witness property sets (precondition + generator) and one shared set of properties to test, then cross-check the witnesses. Each subagent handles a batch of tasks one after another.',
+  description: 'Over a list of tasks, generate witness implementations, witness property sets (precondition + generator + their own properties) and one shared set of properties to test, then cross-check the witnesses. Each subagent handles a batch of tasks one after another.',
   whenToUse: 'Producing candidate implementations and PBT property sets for many specs cheaply, where each subagent follows its own custom instructions (e.g. "write a brute-force implementation")',
   phases: [
     { title: 'Generate', detail: 'per batch of tasks: one subagent per implementer role, per property-set role and one for the properties, each working through the batch sequentially' },
@@ -29,6 +29,9 @@ export const meta = {
 // Agent count = ceil(tasks / batchSize) * (implementers + propertySets + 1 properties author + 1 cross-check).
 // Each task's output has `properties`: tests written from the spec alone, shared by all witnesses, to be run against the program under test.
 // Each property is `def prop_<name>(candidate, *args)` that raises AssertionError when violated. Witnesses (implementations, property sets) are for debugging failures and voting on properties later.
+// Each witness property set also has its own `properties` (same form), written independently of the shared ones. They are never run against the
+// program under test: in the vote (src/pbt_agents/vote.py) a property set whose precondition accepts a disputed input votes for every candidate
+// output on which its own properties hold, next to the witness implementations' votes.
 // All generated code is run through the Docker sandbox (see docs/SANDBOX.md).
 // ---------------------------------------------------------------------------
 
@@ -77,9 +80,22 @@ const PROPSET_SCHEMA = {
           id: { type: 'string', description: 'The task id, copied exactly' },
           precondition: { type: 'string', description: 'Python source defining `def precondition(*args) -> bool`' },
           generator: { type: 'string', description: 'Python source (with imports) defining `def strategy()` returning a hypothesis strategy that yields tuples of positional arguments for the entry point' },
+          properties: {
+            type: 'array',
+            description: "This property set's own properties: used only to vote on which output is correct for a disputed input",
+            items: {
+              type: 'object',
+              properties: {
+                name: { type: 'string', description: 'Short snake_case name' },
+                description: { type: 'string', description: 'One sentence: what must hold' },
+                code: { type: 'string', description: 'Python source (with imports) defining `def prop_<name>(candidate, *args) -> None`; raises AssertionError if violated' },
+              },
+              required: ['name', 'code'],
+            },
+          },
           notes: { type: 'string', description: 'What the property set targets and any spec ambiguity you resolved' },
         },
-        required: ['id', 'precondition', 'generator'],
+        required: ['id', 'precondition', 'generator', 'properties'],
       },
     },
   },
@@ -243,12 +259,22 @@ function implPrompt(batch, role) {
 function propPrompt(batch, role) {
   return `You are one of several independent authors of property-based-testing input spaces. Your role: ${role.name}.\n\nRole instructions:\n${role.instructions}\n\n` +
     `${SEQUENTIAL}\n\n${batch.map(taskBlock).join('\n\n')}\n\n` +
-    `For each task, produce a witness property set made of two parts:\n` +
+    `For each task, produce a witness property set made of three parts:\n` +
     `1. \`def precondition(*args) -> bool\`: True exactly when the arguments are valid inputs under the spec (including constraints only stated in prose). It must never raise.\n` +
     `2. \`def strategy()\`: returns a hypothesis strategy yielding tuples of positional arguments for the entry point. Include the imports it needs.\n` +
-    `Together they define which inputs an implementation is expected to be correct on. Do not write an implementation or an oracle. ` +
-    `Before moving on, check that the strategy runs and look at what fraction of drawn inputs the precondition accepts; ` +
-    `a strategy that mostly produces precondition-rejected inputs is a bug in the property set.\n\n${SANDBOX}\n\n${NO_PEEKING}${shared}`
+    `3. \`properties\`: 2 to 5 properties of your own, each a Python function \`def prop_<name>(candidate, *args) -> None\` that calls \`candidate\` (the function) on the valid input \`args\` ` +
+    `(and, if useful, on inputs derived from it) and raises AssertionError when the behaviour contradicts the spec. They will be used to judge which output is correct ` +
+    `when implementations disagree on one input, so: they must hold for every output the spec allows (watch ties, float rounding, unspecified orderings, several valid answers), ` +
+    `they should pin the output down as tightly as the spec justifies (exact answers the docstring gives, invariants, metamorphic relations), ` +
+    `they must not raise anything but AssertionError on valid inputs, and \`copy.deepcopy\` the inputs before every call to \`candidate\`. ` +
+    `Do not re-solve the task inside a property and compare against your own answer.\n` +
+    `Together the first two define which inputs an implementation is expected to be correct on. Do not write an implementation. ` +
+    `Before moving on, check that the strategy runs and look at what fraction of drawn inputs the precondition accepts ` +
+    `(a strategy that mostly produces precondition-rejected inputs is a bug in the property set), and check your properties in the sandbox against a throwaway implementation of your own ` +
+    `on the docstring examples and a few drawn inputs, so that correct behaviour passes. Do not return that implementation.\n` +
+    `Every name your returned code uses must be defined in the code you return: the precondition and the generator are loaded together and must not depend on the properties; ` +
+    `a property may use helpers from the precondition or the generator. Copy any helper you wrote in your test files into the returned fields, and before returning, ` +
+    `run the returned fields alone (precondition + generator + properties, nothing else) in the sandbox to make sure nothing is missing.\n\n${SANDBOX}\n\n${NO_PEEKING}${shared}`
 }
 
 function propertiesPrompt(batch) {
@@ -264,7 +290,8 @@ function propertiesPrompt(batch) {
     `metamorphic relations (call \`candidate\` on a transformed input and relate the two outputs: permutation, concatenation, scaling, idempotence, symmetry), and any exact answers the docstring pins down.\n` +
     `- \`candidate\` may mutate its arguments: \`copy.deepcopy\` the inputs before every call, and before using them afterwards.\n` +
     `- Prefer properties that catch different kinds of bugs over several variants of one check. Do not make a property so strict that a correct program could violate it (watch ties, float rounding, unspecified orderings).\n` +
-    `- Before moving on, check each property in the sandbox against a throwaway implementation of your own on small hand-picked inputs, including the docstring examples, to make sure correct behaviour passes. Do not return that implementation.\n\n` +
+    `- Before moving on, check each property in the sandbox against a throwaway implementation of your own on small hand-picked inputs, including the docstring examples, to make sure correct behaviour passes. Do not return that implementation.\n` +
+    `- Each property's code is loaded on its own: it must contain every import and helper it uses (copy helpers in rather than sharing them between properties).\n\n` +
     `${SANDBOX}\n\n${NO_PEEKING}${shared}`
 }
 
@@ -274,11 +301,13 @@ function checkPrompt(batch, gen) {
     return `${taskBlock(t, i)}\n\nImplementations for ${t.id}:\n` +
       g.implementations.map((m) => `#### ${m.name}\n\`\`\`python\n${m.code}\n\`\`\``).join('\n\n') +
       `\n\nProperty sets for ${t.id}:\n` +
-      g.propertySets.map((p) => `#### ${p.name}\n\`\`\`python\n${p.precondition}\n\n${p.generator}\n\`\`\``).join('\n\n')
+      g.propertySets.map((p) => `#### ${p.name}\n\`\`\`python\n${p.precondition}\n\n${p.generator}\n\`\`\`` +
+        ((p.properties || []).length ? `\nIts properties:\n` + p.properties.map((q) => `\`\`\`python\n${q.code}\n\`\`\``).join('\n') : '')).join('\n\n')
   })
   return `Cross-check the witnesses generated for each task below. ${SEQUENTIAL.replace('Return one result per task', 'Return one result per task that has witnesses')}\n\n${per.join('\n\n---\n\n')}\n\n` +
     `For each task, and for each of its property sets: draw about ${samples} inputs from strategy(), report whether the generator runs, and the fraction accepted by precondition (report 0 and a problem if the precondition raises). ` +
     `Then, on the precondition-valid inputs from all of the task's property sets, run every implementation (deepcopy the inputs per call, since implementations may mutate them) and report crashes, timeouts and any inputs where implementations return different results. ` +
+    `Also run each property set's own properties as \`prop_<name>(implementation, *args)\` on its own valid inputs, for every implementation, and list a property that fails or raises a non-AssertionError as a problem of that property set (name the property and one input). ` +
     `Compare floats with a small tolerance. Cap the disagreements you list at 10 per task, most informative first. ` +
     `Do NOT decide which side of a disagreement is right and do not edit any witness; just report.\n\n${SANDBOX}\n\n` +
     `Do not look for reference solutions or tests in the repository.`

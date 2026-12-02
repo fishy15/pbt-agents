@@ -11,3 +11,9 @@ wheels/
 
 # Sample runs
 data/runs/
+
+# Earlier prototype, kept locally for reference
+older_version/
+
+# macOS
+.DS_Store

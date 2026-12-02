@@ -4,11 +4,20 @@ For every distinct failing input found by the harness (per task):
 
 1. Precondition vote. Every property set's precondition is run on the input. If more than half of
    them reject it (False or raise), the input is rejected and the failure is dismissed.
-2. Witness vote. Otherwise every witness implementation is run on the input and the outputs are
-   grouped by equality (`eq`). Let p1 be the fraction of the largest group and p2 the fraction of
-   the runner-up (fractions are over the witnesses that returned a value; witnesses that raise or
-   time out do not vote). If p1 - p2 >= tau, the largest group's output is y*.
-3. Otherwise the user is shown the task and the input and picks which witness output is right.
+2. Output vote. Otherwise every witness implementation and every program under test is run on the
+   input; their outputs, grouped by equality (`eq`), are the candidate outputs. The programs under
+   test do not vote. Each witness implementation votes for its own output (one that raises or times
+   out abstains). Each witness property set whose precondition accepts the input votes for every
+   candidate output on which all of its own properties hold, with the program replaced by a stub that
+   returns that output at this input and the witness implementations' majority output at any other
+   input a metamorphic property derives (a property that needs an output the witnesses do not agree on
+   is left out; a set none of whose properties can decide abstains).
+      votes(o) = implementation votes for o + property sets approving o
+      margin   = (votes(top) - votes(runner-up)) / voters        (voters: implementations that
+                 returned a value + property sets that took part; ties go to implementation votes)
+   If margin >= tau, the top output is y*. With no property-set properties this is the plain
+   implementation vote: the fraction for the largest group minus the fraction for the runner-up.
+3. Otherwise the user is shown the task and the input and picks which output is right.
    Answers are saved in a labels file keyed by (task, input), so each question is asked once.
    Without a terminal the questions are printed and left "pending" (put answers in the labels file
    and rerun).
@@ -38,6 +47,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from pbt_agents import private
+from pbt_agents.harness import source_of
 from pbt_agents.sandbox.runner import MAX_CONCURRENT, SandboxUnavailable, run_code
 
 # Runs inside the sandbox. __DATA__ is replaced by a Python string literal holding the job as JSON.
@@ -94,6 +104,10 @@ for ps in DATA["propsets"]:
     try:
         ns = {"__name__": "props"}
         exec(ps["precondition"], ns)
+        try:
+            exec(ps.get("generator") or "", ns)   # as in the harness: helpers the precondition uses may live here
+        except BaseException:
+            pass
         pre.append({"name": ps["name"], "accept": bool(ns["precondition"](*copy.deepcopy(args)))})
     except BaseException:
         pre.append({"name": ps["name"], "accept": False})
@@ -101,19 +115,31 @@ for ps in DATA["propsets"]:
 if DATA.get("pre_only"):
     print(json.dumps({"pre": pre})); sys.exit(0)
 
-groups, wits = [], []   # groups: {"repr", "value", "members"}
+def full(v):
+    r = repr(v)
+    return r if len(r) <= 20000 else None
+
+def place(v):
+    """Index of the candidate output equal to v, adding a new candidate if there is none."""
+    for i, g in enumerate(groups):
+        if eq(g["value"], v):
+            return i
+    groups.append({"repr": short(v), "full": full(v), "value": v, "members": [], "sets": []})
+    return len(groups) - 1
+
+# Candidate outputs: every witness implementation's output and every program's output (programs do not vote).
+groups, wits, wfns = [], [], []
 for w in DATA["witnesses"]:
     try:
-        k, v = call(load(w["code"])[EP], args)
+        fn = load(w["code"])[EP]
+        k, v = call(fn, args)
+        wfns.append(fn)
     except BaseException as e:
         k, v = "raise", "failed to load: %r" % (e,)
     row = {"name": w["name"], "kind": k, "repr": short(v), "group": None}
     if k == "ok":
-        for i, g in enumerate(groups):
-            if eq(g["value"], v):
-                g["members"].append(w["name"]); row["group"] = i; break
-        else:
-            groups.append({"repr": short(v), "value": v, "members": [w["name"]]}); row["group"] = len(groups) - 1
+        row["group"] = place(v)
+        groups[row["group"]]["members"].append(w["name"])
     wits.append(row)
 
 cands = []
@@ -122,13 +148,110 @@ for c in DATA["candidates"]:
         k, v = call(load(c["code"])[EP], args)
     except BaseException as e:
         k, v = "raise", "failed to load: %r" % (e,)
-    match = None
-    if k == "ok":
-        match = next((i for i, g in enumerate(groups) if eq(g["value"], v)), None)
-    cands.append({"id": c["id"], "kind": k, "repr": short(v), "group": match})
+    cands.append({"id": c["id"], "kind": k, "repr": short(v), "group": place(v) if k == "ok" else None})
 
-print(json.dumps({"pre": pre, "witnesses": wits, "cand": cands,
-                  "groups": [{"repr": g["repr"], "members": g["members"]} for g in groups]}))
+# Witness property sets vote too: a set whose precondition accepts the input approves every candidate output
+# on which all of its properties hold. The program is replaced by a stub that returns the candidate at this
+# input and, at any other input a metamorphic property derives, the output a strict majority of the witness
+# implementations agree on (NoAnswer if they do not, and that property is then left out).
+class NoAnswer(BaseException):
+    pass
+
+class PropTimeout(BaseException):
+    pass
+
+def _prof(*_):
+    raise PropTimeout()
+
+signal.signal(signal.SIGPROF, _prof)   # CPU-time limit per property run; ITIMER_REAL stays with call()
+PT = DATA.get("prop_timeout", 5.0)
+_maj = {}
+
+def majority(a):
+    key = repr(a)
+    if key not in _maj:
+        outs = [v for k, v in (call(fn, a) for fn in wfns) if k == "ok"]
+        best = None
+        for v in outs:
+            if sum(eq(v, u) for u in outs) * 2 > len(outs):
+                best = (v,); break
+        _maj[key] = best
+    return _maj[key]
+
+def load_props(ps):
+    """A property set is written as one module: its properties may share helpers defined next to the
+    precondition, the generator or another property, so they are all loaded into one namespace."""
+    ns = {"__name__": "witness_props"}
+    for src in (ps.get("precondition") or "", ps.get("generator") or ""):
+        try:
+            exec(src, ns)
+        except BaseException:
+            pass
+    for p in ps["properties"]:
+        try:
+            exec(p["code"], ns)
+        except BaseException:
+            pass
+    fns = []
+    for p in ps["properties"]:
+        fn = ns.get("prop_" + p["name"])
+        if callable(fn) and fn not in fns:
+            fns.append(fn)
+    return fns
+
+def outcome_of(fn, value):
+    """One property on one candidate output: "pass", "reject" (AssertionError), "error" (anything else), "skip"."""
+    def stub(*a):
+        if eq(tuple(a), tuple(args)):
+            return copy.deepcopy(value)
+        m = majority(a)
+        if m is None:
+            raise NoAnswer()
+        return copy.deepcopy(m[0])
+    signal.setitimer(signal.ITIMER_PROF, PT)
+    try:
+        fn(stub, *copy.deepcopy(args))
+        return "pass"
+    except (NoAnswer, PropTimeout):
+        return "skip"
+    except AssertionError:
+        return "reject"
+    except BaseException:
+        return "error"
+    finally:
+        signal.setitimer(signal.ITIMER_PROF, 0)
+
+def judge_all(fns, values):
+    """-> per candidate: True (approves), False (rejects), None (cannot decide). A property that errors (or
+    cannot decide) on every candidate is broken for this input and is left out; otherwise an error on one
+    candidate counts as rejecting it (e.g. the output has the wrong type)."""
+    table = [[outcome_of(fn, v) for v in values] for fn in fns]
+    table = [row for row in table if any(o in ("pass", "reject") for o in row)]
+    out = []
+    for i in range(len(values)):
+        col = [row[i] for row in table]
+        if any(o in ("reject", "error") for o in col):
+            out.append(False)
+        elif any(o == "pass" for o in col):
+            out.append(True)
+        else:
+            out.append(None)
+    return out
+
+set_voters = []
+for ps, p in zip(DATA["propsets"], pre):
+    if not p["accept"] or not ps.get("properties"):
+        continue
+    fns = load_props(ps)
+    verdicts = judge_all(fns, [g["value"] for g in groups]) if fns and groups else []
+    if any(v is not None for v in verdicts):
+        set_voters.append(ps["name"])
+        for g, v in zip(groups, verdicts):
+            if v:
+                g["sets"].append(ps["name"])
+
+print(json.dumps({"pre": pre, "witnesses": wits, "cand": cands, "set_voters": set_voters,
+                  "groups": [{"repr": g["repr"], "full": g["full"], "members": g["members"], "sets": g["sets"]} for g in groups]}))
 '''
 
 
@@ -140,15 +263,22 @@ def decide(info: dict, tau: float) -> dict:
     if len(pre) - accept > len(pre) / 2:
         return {**base, "decision": "rejected", "group": None}
     groups = info["groups"]
-    sizes = sorted((len(g["members"]) for g in groups), reverse=True)
-    voters = sum(sizes)
-    if voters == 0:
+    # Each witness implementation votes for its own output; each witness property set that took part votes
+    # for every output it approves. A property set that approves several outputs adds to each of them, so it
+    # narrows the field without changing the lead between outputs it cannot tell apart.
+    impl = [len(g["members"]) for g in groups]
+    votes = [len(g["members"]) + len(g.get("sets") or []) for g in groups]
+    voters = sum(impl) + len(info.get("set_voters") or [])
+    base["votes"] = votes
+    base["voters"] = voters
+    if voters == 0 or not groups or max(votes) == 0:
         return {**base, "decision": "ask", "group": None, "margin": None}
-    p1 = sizes[0] / voters
-    p2 = (sizes[1] / voters) if len(sizes) > 1 else 0.0
-    base["margin"] = round(p1 - p2, 4)
-    if p1 - p2 >= tau - 1e-9:
-        return {**base, "decision": "witnesses", "group": max(range(len(groups)), key=lambda i: len(groups[i]["members"]))}
+    order = sorted(range(len(groups)), key=lambda i: (-votes[i], -impl[i], i))
+    runner_up = votes[order[1]] if len(order) > 1 else 0
+    margin = (votes[order[0]] - runner_up) / voters
+    base["margin"] = round(margin, 4)
+    if margin >= tau - 1e-9:
+        return {**base, "decision": "witnesses", "group": order[0]}
     return {**base, "decision": "ask", "group": None}
 
 
@@ -165,7 +295,9 @@ def _ask(task: dict, prompt: str, info: dict, d: dict) -> dict | None:
     print("input:", info["args_repr"][:1000])
     print(f"preconditions accepting it: {d['pre_accept']}/{d['pre_total']}")
     for i, g in enumerate(info["groups"]):
-        print(f"  [{i}] {g['repr']}    <- {', '.join(g['members'])}")
+        who = ", ".join(g["members"]) or "no witness implementation"
+        sets = f"; property sets approving: {', '.join(g['sets'])}" if g.get("sets") else ""
+        print(f"  [{i}] {g['repr']}    <- {who}{sets}")
     for w in info["witnesses"]:
         if w["kind"] != "ok":
             print(f"  (no vote) {w['name']}: {w['kind']} {w['repr']}")
@@ -191,7 +323,7 @@ def vote(tasks: list[dict], rows: list[dict], mutants: list[dict], tau: float = 
     prompt_of = {}
     for m in mutants:
         prompt_of[m["task_id"]] = m["prompt"]
-        src[m["id"]] = m["prompt"] + m["mutated_solution"]
+        src[m["id"]] = source_of(m)
 
     # The unit voted on is a *call*: an input the program was actually run on inside the failing property run
     # (a metamorphic property calls the program on inputs it derives from its own arguments).
@@ -205,7 +337,8 @@ def vote(tasks: list[dict], rows: list[dict], mutants: list[dict], tau: float = 
     def probe_pre(key):
         tid, rep = key
         data = {"entry_point": tmap[tid]["entry_point"], "args_repr": rep, "call_timeout": 2.0, "pre_only": True,
-                "propsets": [{k: p[k] for k in ("name", "precondition")} for p in tmap[tid]["propertySets"]]}
+                "propsets": [{"name": p["name"], "precondition": p["precondition"], "generator": p.get("generator") or ""}
+                             for p in tmap[tid]["propertySets"]]}
         res = run_code(_SCRIPT.replace("__DATA__", repr(json.dumps(data))), timeout=timeout)
         try:
             return json.loads(res["stdout"].strip().splitlines()[-1])["pre"]
@@ -227,7 +360,9 @@ def vote(tasks: list[dict], rows: list[dict], mutants: list[dict], tau: float = 
         (tid, rep), e = item
         t = tmap[tid]
         data = {"entry_point": t["entry_point"], "args_repr": rep, "call_timeout": 2.0,
-                "propsets": [{k: p[k] for k in ("name", "precondition")} for p in t["propertySets"]],
+                "propsets": [{"name": p["name"], "precondition": p["precondition"], "generator": p.get("generator") or "",
+                              "properties": p.get("properties") or []}
+                             for p in t["propertySets"]],
                 "witnesses": [{"name": w["name"], "code": w["code"]} for w in t.get("implementations") or []],
                 "candidates": [{"id": c, "code": src[c]} for c in sorted(e["cands"])]}
         res = run_code(_SCRIPT.replace("__DATA__", repr(json.dumps(data))), timeout=timeout)
@@ -250,8 +385,10 @@ def vote(tasks: list[dict], rows: list[dict], mutants: list[dict], tau: float = 
         if info is None:
             out.append({**rec, "decision": "error", "y_star": None}); continue
         d = decide(info, tau)
-        rec.update({k: d[k] for k in ("pre_accept", "pre_total") if k in d}, margin=d.get("margin"))
-        rec["witness_outputs"] = {g["repr"]: g["members"] for g in info["groups"]}
+        rec.update({k: d[k] for k in ("pre_accept", "pre_total", "voters") if k in d}, margin=d.get("margin"))
+        rec["witness_outputs"] = {g["repr"]: g["members"] for g in info["groups"]}   # includes program-only outputs ([])
+        rec["set_votes"] = {g["repr"]: g.get("sets") or [] for g in info["groups"]}
+        rec["set_voters"] = info.get("set_voters") or []
         y = None
         if d["decision"] == "rejected":
             rec["decision"] = "rejected"
@@ -270,6 +407,7 @@ def vote(tasks: list[dict], rows: list[dict], mutants: list[dict], tau: float = 
             else:
                 rec["decision"], y = "accepted_by_user", lab["y_star"]
         rec["y_star"] = y
+        rec["y_star_full"] = next((g.get("full") for g in info["groups"] if g["repr"] == y), None) if y is not None else None
         verdicts = {}
         for c in info["cand"]:
             if rec["decision"] in ("rejected", "rejected_by_user"):
@@ -304,7 +442,7 @@ def vote(tasks: list[dict], rows: list[dict], mutants: list[dict], tau: float = 
         calls = []
         for rep in _calls(r):
             v = (by_call.get((r["task_id"], rep)) or {}).get("verdicts", {}).get(r["candidate"])
-            calls.append({"input": rep[:300], "verdict": v["verdict"] if v else "unresolved"})
+            calls.append({"input": rep[:300], "input_repr": rep, "verdict": v["verdict"] if v else "unresolved"})
         kinds = {c["verdict"] for c in calls}
         verdict = ("bug" if "bug" in kinds else "unresolved" if "unresolved" in kinds or not kinds
                    else "dismissed" if "dismissed" in kinds else "property_wrong")

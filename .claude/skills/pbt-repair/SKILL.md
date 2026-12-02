@@ -1,9 +1,9 @@
 ---
 name: pbt-repair
-description: Run the whole pbt-agents pipeline end to end on a set of buggy HumanEval+ mutants - generate witnesses and property-based tests, run them, vote on failing inputs, then repair what the vote found wrong (programs, properties, property sets) and score the repairs. Use when the user asks to run the pipeline, the repair process, or "the whole system" on some mutants (ids, tasks, a file of ids, or a random sample).
+description: Run the whole pbt-agents pipeline end to end on a set of buggy HumanEval+ mutants - generate witnesses and property-based tests, then run the repair loop (test, vote on failing inputs, repair what the vote found wrong - programs, properties, property sets - under the verdict log, adopt, retest) and score the repairs. Use when the user asks to run the pipeline, the repair process, the repair loop, or "the whole system" on some mutants (ids, tasks, a file of ids, or a random sample).
 ---
 
-# pbt-repair: mutants -> tests -> vote -> repair -> report
+# pbt-repair: mutants -> tests -> (test -> vote -> repair -> adopt)* -> report
 
 You drive the pipeline. CLI steps are deterministic: run them, read the output, do not improvise. The two LLM stages are the workflows `.claude/workflows/witnesses.js` and `.claude/workflows/repair.js` (the user invoking this skill is their opt-in to use the Workflow tool). You are also the human-in-the-loop front end: you ask the user the questions the vote cannot settle.
 
@@ -18,14 +18,15 @@ Options (all optional; an option given here is used as is and not asked about ag
 
 | Option | Default | Used for |
 |---|---|---|
-| `tau` | 0.5 | how far the top witness output must lead the runner-up (`harness --tau`, `revote --tau`); 0 accepts the plurality, higher asks the user more often |
+| `tau` | 0.5 | required vote margin, (votes for the top output - votes for the runner-up) / voters, where witness implementations and witness property sets both vote (`test --tau`, `revote --tau`); 0 accepts the plurality, higher asks the user more often |
+| `max-iters` | 3 | repair budget: loop iterations per chunk (`test --max-iters`) |
 | `model`, `effort` | ask (suggest `haiku`/`low`) | every workflow agent (`args.model` / `args.effort`) |
 | `max-rounds` | 4 | check-and-revise rounds per repair agent (`args.maxRounds` of `repair.js`) |
-| `examples` | 200 | Hypothesis examples per property (`harness --examples`) |
+| `examples` | 200 | Hypothesis examples per property (`test --examples`) |
 | `chunk-size` | 20 | tasks per chunk (`prepare --chunk-size`) |
 | `workdir` | `data/runs/<name>` | where the run lives |
 | `pilot` | on if more than 3 chunks | `pilot=yes` runs only the first chunk, `pilot=no` runs all |
-| `test-repair` | yes | `test-repair=no` skips step 2d (repairing wrong properties / property sets) |
+| `test-repair` | yes | `test-repair=no` leaves wrong properties / property sets alone (drop `propertyIds` / `generatorIds` from the repair workflow args) |
 | `no-ask` | no | `no-ask=yes` never asks the user about undecided inputs; they stay unresolved |
 
 If an option is not in the list or its value makes no sense, say so and ask instead of guessing. State the final values of all options in your plan message in step 1.
@@ -36,7 +37,8 @@ All commands run from the project root. `PIPE` below means `uv run python -m pbt
 
 - Never read, list, grep or cat the private canonical file (`~/.cache/pbt-agents/`), the Hugging Face cache, or any `evalplus` package, and never hand their contents to a subagent. Only the CLI tools read the canonical solutions. This applies to you too.
 - Run generated code only through the sandbox (the CLI tools and workflows do that). If a command exits with code 125 or says "sandbox unavailable", stop and tell the user to start Docker / build the image (`docker build -t pbt-sandbox docker/sandbox`); do not run code locally instead.
-- Do not edit mutants, witnesses, properties or repairs by hand to make numbers look better. Report what the tools say.
+- Do not edit mutants, witnesses, properties, repairs, `current/` or `verdict_log.json` by hand to make numbers look better. Report what the tools say.
+- The witnesses (`witnesses.json`) never change inside the loop: they are the reference the loop is checked against. Only `adopt` changes what is under test (`current/`).
 
 ## 0. Preflight
 
@@ -53,46 +55,41 @@ PIPE prepare RUN --ids ... | --tasks ... | --ids-file F | --sample N [--seed S] 
 ```
 
 It prints the mutants, tasks, chunks and an upper bound on agents. Then ask the user (AskUserQuestion), in one call, only about options they did not already give:
-- model for the LLM stages: inherit this session's model, or `haiku` at `low` effort to cut cost (measured: one haiku/low repair agent used roughly 33k tokens; witnesses cost was not measured);
+- model for the LLM stages: inherit this session's model, or `haiku` at `low` effort to cut cost (measured: one haiku/low agent used roughly 35-40k tokens);
 - chunk size, if more than one chunk;
 - whether to run on the whole plan or only the first chunk as a pilot (recommend a pilot when there are more than ~3 chunks).
 
-Say the agent counts before starting. A workflow is limited to 1000 agents and the session's "Dynamic workflow size" setting may need raising for large runs. Chunks run one after another, never in parallel.
+Say the agent counts before starting: the witnesses workflow once per chunk, then one repair agent per job per loop iteration, for up to `max-iters` iterations. A workflow is limited to 1000 agents and the session's "Dynamic workflow size" setting may need raising for large runs. Chunks run one after another, never in parallel.
 
-## 2. For each chunk `C=RUN/chunk-NN` (skip stages whose file exists; use `PIPE status RUN`)
+## 2. For each chunk `C=RUN/chunk-NN` (use `PIPE status RUN` to see where it stands and resume)
 
-### 2a. Witnesses and properties
+### 2a. Witnesses and properties (once per chunk)
 Read `C/tasks.json` and run the Workflow tool with `scriptPath` `.claude/workflows/witnesses.js` and `args` `{tasks: <that list>, model?, effort?}` (the `model` / `effort` options). When it completes, the notification names an `output-file`; save the return value with:
 ```
 PIPE result <output-file> --out C/witnesses.json
 ```
-(Use the output file, never the text in the notification: that text is HTML-escaped.) If agents returned nothing for a task, the harness will skip it with a warning; note which tasks.
+(Use the output file, never the text in the notification: that text is HTML-escaped.) If agents returned nothing for a task, the harness will skip it with a warning; note which tasks. Mention any cross-check problems (crashes, disagreements, property-set properties that fail on implementations).
 
-### 2b. Run the properties and vote
-```
-uv run python -m pbt_agents.harness C/witnesses.json --mutants C/mutants.jsonl --out C/harness.jsonl \
-  --votes-out C/votes.jsonl --jobs-out C/jobs.json --labels C/labels.json --no-ask [--tau T] [--examples N]
-```
-Read the summary: canonical solutions failing a property (should be 0; if not, say which and why it matters), errors, uncaught mutants, and the vote summary (`bug`, `property_wrong`, `generator_wrong`, `dismissed`, `unresolved`).
+### 2b. The repair loop
 
-### 2c. Human questions
-`PIPE pending C` lists inputs where the witnesses were not decisive. If it is not `[]` (and `no-ask` is not set), ask the user (AskUserQuestion, up to 4 questions per call): show the task spec briefly, the input, and one option per witness output ("(witnesses a, b)"), plus an "invalid input" option. For each answer: `PIPE label C --item N --choice K` (or `--choice reject`). If there are more than ~20, say so and ask whether to answer them, skip them (they stay unresolved, which means no repair for those), or rerun with a lower `--tau`. After labelling: `PIPE revote C --tau T` (the same tau as in 2b), which redoes the vote and the repair jobs.
+Repeat until a `LOOP` line says the chunk is done (`pass`, `stuck`, or budget reached):
 
-### 2d. Repair the tests first
-`PIPE ids C/jobs.json` prints `{ids, propertyIds, generatorIds}`. If `propertyIds` or `generatorIds` is non-empty, wrong tests are contaminating the verdicts, so fix them before the programs:
-1. Workflow `.claude/workflows/repair.js` with args `{jobsPath: "C/jobs.json", propertyIds, generatorIds, maxRounds?, model?, effort?}` (no `ids`). Skip this whole step if `test-repair=no`. Save with `PIPE result <output-file> --out C/repairs.tests.json`.
-2. `uv run python -m pbt_agents.repair evaluate C/jobs.json C/repairs.tests.json --mutants C/mutants.jsonl --out C/scored.tests.jsonl`
-3. `PIPE apply-tests C` (adopts only repairs that pass their own checks) and rerun 2b (same command; saved labels are reused) and 2c. One round only: if test jobs remain afterwards, report them, do not loop.
-
-### 2e. Repair the programs
-`PIPE ids C/jobs.json` again; use `ids`. If empty, say so (nothing confirmed buggy) and move on. Otherwise run `repair.js` with `{jobsPath: "C/jobs.json", ids, maxRounds?, model?, effort?}`, save with `PIPE result <output-file> --out C/repairs.json`, then:
-```
-uv run python -m pbt_agents.repair evaluate C/jobs.json C/repairs.json --mutants C/mutants.jsonl --out C/scored.jsonl
-```
+1. **Test.** `PIPE test C [--tau T] [--examples N] [--max-iters K]`. It runs the current shared properties on the current programs (and the canonical solution as a sanity check) in the sandbox, votes on every failing input, records the verdicts in `C/verdict_log.json`, writes repair jobs that carry the log, and ends with a `LOOP iter-NN: <state>` line. Read the summary: canonical solutions failing a property (should be 0; if not, say which and why it matters), errors, uncaught programs, the vote summary (`bug`, `property_wrong`, `generator_wrong`, `dismissed`, `unresolved`) and the log growth.
+   - `pass`: no property fails on any program. The chunk is done.
+   - `stuck`: programs still fail but nothing can be repaired (only unresolved or dismissed runs). The chunk is done; report why.
+   - `ask`: go to step 2.
+   - `repair`: go to step 3.
+   - `budget reached`: the chunk is done; report what is still failing.
+2. **Human questions** (state `ask`). `PIPE pending C` lists inputs where the vote was not decisive. If `no-ask` is set, skip this step; those runs stay unresolved and the state after `revote` decides what happens next. Otherwise ask the user (AskUserQuestion, up to 4 questions per call): show the task spec briefly, the input, and one option per candidate output ("(witnesses a, b; property sets x, y)", or "(only the program under test)" when no witness produced it), plus an "invalid input" option. For each answer: `PIPE label C --item N --choice K` (or `--choice reject`). If there are more than ~20, say so and ask whether to answer them, skip them, or lower `tau`. Then `PIPE revote C --tau T` (the same tau), which redoes the vote, the log and the jobs for this iteration and prints a new `LOOP` line.
+3. **Repair** (state `repair`). `PIPE ids C` prints `{jobsPath, ids, propertyIds, generatorIds}`. Run the Workflow `.claude/workflows/repair.js` once with `{jobsPath, ids, propertyIds, generatorIds, maxRounds?, model?, effort?}` (programs, properties and property sets are repaired in the same round; with `test-repair=no` pass only `ids`). Each agent sees the verdict log of its task through `repair show` and is checked against it by `repair check`. Save with `PIPE result <output-file> --out <iter dir>/repairs.json` (the iter dir is the directory of `jobsPath`), then score:
+   ```
+   uv run python -m pbt_agents.repair evaluate <iter dir>/jobs.json <iter dir>/repairs.json --mutants C/mutants.jsonl --out <iter dir>/scored.jsonl
+   ```
+4. **Adopt.** `PIPE adopt C` makes every repair that passed its own checks current (confirmed cases, regressions and the verdict log; never the held-out canonical comparison) and closes the iteration. It lists repairs it did not adopt and why (e.g. "breaks 3 settled verdict(s)"). If it says `stuck` (nothing adopted), the chunk is done; otherwise go back to step 1. A repair often exposes a new failure (e.g. a fixed program now shows that a property was wrong); the next `test` judges it the same way.
 
 ## 3. Report
 
 ```
 PIPE report RUN
 ```
-Then tell the user, in plain words: how many mutants were confirmed buggy; how many programs were `repaired` (fixes every confirmed case and agrees with the canonical solution), `plausible_only` (fixes the confirmed cases but differs from the canonical solution elsewhere) and `failed`; which properties and property sets were repaired and what changed; what stayed unresolved (skipped questions, tasks with no tests, uncaught mutants); and where the files are. Be candid about limits: `repaired` is measured on generated inputs, and a mutant no property catches is never repaired.
+Then tell the user, in plain words: how many mutants were confirmed buggy; how many were repaired and in which iteration; how many pass every property at the end; for the adopted program repairs, the held-out canonical verdict (`repaired`: agrees with the canonical solution; `plausible_only`: passes its checks but differs from the canonical solution elsewhere; `failed`); which properties and property sets were repaired and what changed; which repairs were not adopted and why (especially verdict-log violations, which are blocked laundering or regressions); how the loop ended (pass, stuck, budget); the verdict-log size; and where the files are. Be candid about limits: `repaired` is measured on generated inputs, and a mutant no property catches is never repaired.

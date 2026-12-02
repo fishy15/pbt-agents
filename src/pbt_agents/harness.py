@@ -237,6 +237,12 @@ def check_candidate(candidate: str, entry_point: str, propsets: list[dict], prop
         return [{"propset": s, "property": p, "status": "error", "detail": detail} for s, p in pairs]
 
 
+def source_of(program: dict) -> str:
+    """The current source of a program under test: an adopted repair (`code`, set by the repair loop) or the
+    mutant as generated (prompt + mutated_solution)."""
+    return program.get("code") or program["prompt"] + program["mutated_solution"]
+
+
 def run(tasks: list[dict], mutants: list[dict], examples: int = 200, timeout: float = 120,
         workers: int = MAX_CONCURRENT) -> list[dict]:
     """-> one row per (candidate, property set, property)."""
@@ -258,7 +264,7 @@ def run(tasks: list[dict], mutants: list[dict], examples: int = 200, timeout: fl
             jobs.append((t, t["id"], "canonical", canon[t["id"]]))
         else:
             print(f"warning: no canonical solution for {t['id']} (see pbt_agents.private); not sanity-checked", file=sys.stderr)
-        jobs += [(t, m["id"], "mutant", m["prompt"] + m["mutated_solution"]) for m in ms]
+        jobs += [(t, m["id"], "mutant", source_of(m)) for m in ms]
 
     def one(job):
         t, cid, kind, src = job
