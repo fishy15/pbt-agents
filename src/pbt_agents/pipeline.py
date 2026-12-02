@@ -350,10 +350,17 @@ def adopt(a) -> None:
 
 # --------------------------------------------------------------------------- status / report
 
+def _is_one_pass(d: Path) -> bool:
+    """A chunk from the previous one-pass version: its results sit in the chunk directory, not in iter-*/."""
+    return not _iters(d) and (d / "harness.jsonl").exists()
+
+
 def _chunk_state(d: Path) -> str:
     if not (d / "witnesses.json").exists():
         return "next: witnesses workflow"
     its = _iters(d)
+    if _is_one_pass(d):
+        return "one-pass layout (no repair loop)"
     if not its:
         return "next: test (iteration 0)"
     it = its[-1]
@@ -379,6 +386,38 @@ def status(a) -> None:
         print(f"{d.name}: {len(_iters(d))} iteration(s); {_chunk_state(d)}")
 
 
+def _report_one_pass(d: Path, mutants: list[dict], tot) -> None:
+    """Report a chunk of the previous version: one harness pass, one round of repairs, nothing re-tested."""
+    harness_rows = _jsonl(d / "harness.jsonl")
+    votes = _jsonl(d / "votes.jsonl") if (d / "votes.jsonl").exists() else []
+    scored = {r["id"]: r for r in (_jsonl(d / "scored.jsonl") if (d / "scored.jsonl").exists() else [])}
+    tests = _jsonl(d / "scored.tests.jsonl") if (d / "scored.tests.jsonl").exists() else []
+    runs, verdicts_any = defaultdict(int), defaultdict(set)
+    for r in votes:
+        if r.get("type") == "row":
+            runs[r["verdict"]] += 1
+            verdicts_any[r["candidate"]].add(r["verdict"])
+    failed = {r["candidate"] for r in harness_rows if r["kind"] == "mutant" and r["status"] == "failed"}
+    canon = [r for r in harness_rows if r["kind"] == "canonical"]
+    print("one-pass layout: harness, vote, one round of repairs (no re-test, no verdict log)")
+    print(f"- runs: " + (", ".join(f"{k}={v}" for k, v in sorted(runs.items())) or "none")
+          + f"; canonical runs failing a property: {sum(r['status'] == 'failed' for r in canon)} of {len(canon)}")
+    print("programs:")
+    for m in mutants:
+        s = scored.get(m["id"])
+        print(f"  {m['id']}: {'confirmed buggy' if 'bug' in verdicts_any[m['id']] else 'never confirmed buggy'}; "
+              f"{'fails a property' if m['id'] in failed else 'passes every property'}"
+              + (f"; program repair vs held-out canonical: {s['verdict']}" if s else "; no program repair"))
+        tot["confirmed"] += "bug" in verdicts_any[m["id"]]
+        tot["failing_before"] += m["id"] in failed
+        if s:
+            tot["repair_scored"] += 1
+            tot[f"canonical_{s['verdict']}"] += 1
+    for s in tests:
+        print(f"  test repair {s['id']}: {s.get('verdict')}"
+              f"{'; log violations ' + str(s['log_violations']) if s.get('log_violations') else ''}")
+
+
 def report(a) -> None:
     from pbt_agents import verdict_log as VL
     run = Path(a.run)
@@ -390,6 +429,13 @@ def report(a) -> None:
         mutants = _jsonl(d / "mutants.jsonl")
         tot["mutants"] += len(mutants)
         print(f"\n## {d.name}: {len(mutants)} mutants, {len(its)} iteration(s); {_chunk_state(d)}")
+        if _is_one_pass(d):
+            tot["one_pass"] += 1
+            _report_one_pass(d, mutants, tot)
+            continue
+        if not its:
+            print("no results yet")
+            continue
         verdicts_any, scored = defaultdict(set), {}
         for it in its:
             st = _json(it / "state.json") or {}
@@ -430,6 +476,12 @@ def report(a) -> None:
                   f"{'; log violations ' + str(s['log_violations']) if s.get('log_violations') else ''}")
         if (d / "verdict_log.json").exists():
             print(f"verdict log: {VL.summary(VL.load(d / 'verdict_log.json'))}")
+    if tot["one_pass"]:
+        print(f"\n## total (one-pass layout): {tot['mutants']} mutants; {tot['confirmed']} confirmed buggy; "
+              f"{tot['failing_before']} fail a property; {tot['repair_scored']} program repairs scored vs the held-out canonical: "
+              f"repaired={tot['canonical_repaired']}, plausible_only={tot['canonical_plausible_only']}, failed={tot['canonical_failed']}")
+        print(f"files: {run}/chunk-*/")
+        return
     print(f"\n## total: {tot['mutants']} mutants; {tot['confirmed']} confirmed buggy; {tot['repaired']} repaired; "
           f"{tot['passing']} pass every property at the end; adopted program repairs vs the held-out canonical: "
           f"repaired={tot['canonical_repaired']}, plausible_only={tot['canonical_plausible_only']}, failed={tot['canonical_failed']}")
