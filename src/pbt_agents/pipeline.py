@@ -548,7 +548,7 @@ def compute_stats(run: Path) -> dict:
     chunks = _run_chunks(run)
     S = {"chunks": len(chunks), "layouts": defaultdict(int), "mutants": 0, "first_failed": 0, "confirmed": 0,
          "sole_catcher": 0, "canon_runs": 0, "canon_failed": 0, "canon_tasks_failing": set(),
-         "decisions": defaultdict(int), "verdicts": defaultdict(int), "probe_errors": [],
+         "decisions": defaultdict(int), "margin": defaultdict(lambda: [0, 0]), "verdicts": defaultdict(int), "probe_errors": [],
          "repair": defaultdict(lambda: defaultdict(int)), "caught_before": 0, "caught_after": 0, "caught_total": 0,
          "log_violations": 0, "not_adopted": 0, "adopted": 0, "convergence": defaultdict(lambda: [0, 0]),
          "end_states": defaultdict(int), "program_repaired_of_confirmed": 0, "cost": defaultdict(float), "cost_chunks": 0, "dataset_tests": [0, 0]}
@@ -576,6 +576,10 @@ def compute_stats(run: Path) -> dict:
                     confirmed.add(r["candidate"])
             elif r.get("type") == "call":
                 S["decisions"][r.get("decision")] += 1
+                if r.get("decision") not in ("rejected", "error"):   # an output vote took place
+                    m = S["margin"][r.get("decision")]
+                    m[1] += 1
+                    m[0] += r.get("margin") is None or r["margin"] < 1 - 1e-9
                 if r.get("decision") == "error":
                     e = r.get("error") or {}
                     S["probe_errors"].append(f"{r['task_id']} {r['input_repr'][:60]}: {e.get('cause', 'cause not recorded')}")
@@ -621,6 +625,8 @@ def stats(a) -> None:
                          "canonical_runs_failing_a_property": _rate(S["canon_failed"], S["canon_runs"]),
                          "canonical_tasks_failing_a_property": sorted(S["canon_tasks_failing"])},
            "vote": {"run_verdicts": dict(S["verdicts"]), "input_decisions": dict(S["decisions"]),
+                    "margin_below_1": {"overall": _rate(sum(v[0] for v in S["margin"].values()), sum(v[1] for v in S["margin"].values())),
+                                       "by_decision": {k: _rate(*v) for k, v in S["margin"].items()}},
                     "probe_errors": S["probe_errors"]},
            "repair": {t: dict(v) for t, v in S["repair"].items()},
            "program_repaired_of_confirmed_buggy": _rate(S["program_repaired_of_confirmed"], S["confirmed"]),
@@ -639,6 +645,10 @@ def stats(a) -> None:
         print(f"  tasks with a canonical failure: {', '.join(sorted(S['canon_tasks_failing']))}")
     print("\n## vote")
     print(f"  run verdicts: {dict(S['verdicts'])}\n  input decisions: {dict(S['decisions'])}")
+    mg = out["vote"]["margin_below_1"]
+    print(f"  inputs with margin < 1 (of those with an output vote): {_fmt(mg['overall'])}")
+    for k, r in sorted(mg["by_decision"].items(), key=lambda kv: str(kv[0])):
+        print(f"    {k}: {_fmt(r)}")
     for e in S["probe_errors"]:
         print(f"  probe error: {e}")
     print("\n## repair")
