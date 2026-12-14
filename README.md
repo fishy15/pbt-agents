@@ -2,19 +2,6 @@
 
 AI Disclosure: Most of the code and documentation in this repository was AI-generated with some human review.
 
-## Docs
-
-- [docs/MUTATE.md](docs/MUTATE.md): how the dataset of subtly incorrect HumanEval+ solutions is generated, and which mutation types it covers.
-- [docs/HUMANEVALPACK.md](docs/HUMANEVALPACK.md): the second bug source (HumanEvalPack's human-written buggy solutions) and how it is kept separate from the mutants.
-- [docs/SANDBOX.md](docs/SANDBOX.md): Docker-based service for running generated code safely.
-- `.claude/workflows/witnesses.js`: subagent workflow that generates witness implementations, witness property sets (precondition, generator and their own properties) and one shared set of properties over a list of tasks.
-- `src/pbt_agents/harness.py`: runs the shared properties as Hypothesis tests on the canonical solution and each mutant (inside the sandbox); on a failure it runs the witnesses on the failing input to help debug.
-- `src/pbt_agents/vote.py`: for each failing input, property sets vote on whether the input is valid, then witness implementations (each for its own output) and witness property sets (each for every candidate output its own properties accept) vote on the intended output y*, accepted if its lead over the runner-up, as a fraction of the voters, is at least `--tau`; otherwise the user is asked; the votes are on the program inputs the failing property run actually used (its calls), and each failing run is labelled `bug` (the program returned something other than y*) `property_wrong` (every call returned y*, yet the property raised) or `generator_wrong` (the input the generator produced was already invalid). The harness runs it automatically (`--tau`, `--labels`, `--no-vote`).
-- `src/pbt_agents/repair.py` + `.claude/workflows/repair.js`: a subagent repairs every program labelled `bug` (from the spec and the confirmed (input, y*) cases) and every property labelled `property_wrong` (it must accept the outputs the witnesses agreed on, still reject the real bugs, and not fail the witnesses), and every property set labelled `generator_wrong` (it generated an input most property sets' preconditions reject: its precondition and generator must reject it, stop producing such inputs, still accept valid ones and still catch the real bugs), checking each attempt in the sandbox. `repair evaluate` scores the repairs afterwards, including agreement with the canonical solution (never shown to the agent). Jobs come from `harness --jobs-out`.
-- `src/pbt_agents/verdict_log.py`: the verdict log. Every verdict the vote settles (an input's consensus output, an input ruled invalid or valid, a property run ruled correct, a bug a property caught) is kept across the repair loop, and every later repair is checked against all of them: a program repair must keep every settled output, a property repair must keep rejecting the bugs it caught (so it cannot launder them), a property-set repair must keep rejecting invalid inputs and accepting valid ones.
-- `.claude/skills/pbt-repair/SKILL.md` + `src/pbt_agents/pipeline.py`: run everything end to end in a Claude Code session with `/pbt-repair <mutant ids | tasks | sample>`. The skill chunks the mutants, runs the witnesses workflow, then the repair loop per chunk: `test` (properties on the current programs, vote, log, jobs) -> questions the vote cannot settle -> `repair.js` -> `repair evaluate` -> `adopt` (repairs that pass their checks, including the log, become current) -> `test` again, until no property fails, nothing can be repaired, or the iteration budget (`--max-iters`, default 3) runs out. It ends with a report.
-- `src/pbt_agents/private.py`: keeps canonical solutions and mutation details in a private file outside the project, so no agent is handed them (see docs/MUTATE.md).
-
 ## Setup
 
 You need macOS or Linux, [uv](https://docs.astral.sh/uv/), Docker, and Claude Code for the agent stages. All commands run from the repository root.
@@ -42,6 +29,14 @@ echo 'print(1+1)' | uv run python -m pbt_agents.sandbox.runner -     # prints 2;
 ```
 
 ## Running
+
+### Reproduce experiments
+
+To reproduce the experiments in our report, run the following commands after setting up the current repository and opening it in Claude Code:
+```
+/pbt-repair sample=100 seed=1 source=humanevalplus model=haiku effort=low
+/pbt-repair sample=100 seed=1 source=humanevalpack model=haiku effort=low
+```
 
 ### Quick check without any LLM calls
 
@@ -135,3 +130,17 @@ claude              # then: /pbt-repair HumanEval/12 model=haiku effort=low work
 ```
 
 Its `/pbt-repair` skill runs the one-pass flow: witnesses, harness and vote, repair the wrong tests, re-run the harness once, repair the programs, then report. The sandbox image and the private canonical file are shared, so no other setup is needed. To remove the worktree afterwards, run `git worktree remove ../pbt-agents-v1` from the main checkout.
+
+## Docs
+
+- [docs/MUTATE.md](docs/MUTATE.md): how the dataset of subtly incorrect HumanEval+ solutions is generated, and which mutation types it covers.
+- [docs/HUMANEVALPACK.md](docs/HUMANEVALPACK.md): the second bug source (HumanEvalPack's human-written buggy solutions) and how it is kept separate from the mutants.
+- [docs/SANDBOX.md](docs/SANDBOX.md): Docker-based service for running generated code safely.
+- `.claude/workflows/witnesses.js`: subagent workflow that generates witness implementations, witness property sets (precondition, generator and their own properties) and one shared set of properties over a list of tasks.
+- `src/pbt_agents/harness.py`: runs the shared properties as Hypothesis tests on the canonical solution and each mutant (inside the sandbox); on a failure it runs the witnesses on the failing input to help debug.
+- `src/pbt_agents/vote.py`: for each failing input, property sets vote on whether the input is valid, then witness implementations (each for its own output) and witness property sets (each for every candidate output its own properties accept) vote on the intended output y*, accepted if its lead over the runner-up, as a fraction of the voters, is at least `--tau`; otherwise the user is asked; the votes are on the program inputs the failing property run actually used (its calls), and each failing run is labelled `bug` (the program returned something other than y*) `property_wrong` (every call returned y*, yet the property raised) or `generator_wrong` (the input the generator produced was already invalid). The harness runs it automatically (`--tau`, `--labels`, `--no-vote`).
+- `src/pbt_agents/repair.py` + `.claude/workflows/repair.js`: a subagent repairs every program labelled `bug` (from the spec and the confirmed (input, y*) cases) and every property labelled `property_wrong` (it must accept the outputs the witnesses agreed on, still reject the real bugs, and not fail the witnesses), and every property set labelled `generator_wrong` (it generated an input most property sets' preconditions reject: its precondition and generator must reject it, stop producing such inputs, still accept valid ones and still catch the real bugs), checking each attempt in the sandbox. `repair evaluate` scores the repairs afterwards, including agreement with the canonical solution (never shown to the agent). Jobs come from `harness --jobs-out`.
+- `src/pbt_agents/verdict_log.py`: the verdict log. Every verdict the vote settles (an input's consensus output, an input ruled invalid or valid, a property run ruled correct, a bug a property caught) is kept across the repair loop, and every later repair is checked against all of them: a program repair must keep every settled output, a property repair must keep rejecting the bugs it caught (so it cannot launder them), a property-set repair must keep rejecting invalid inputs and accepting valid ones.
+- `.claude/skills/pbt-repair/SKILL.md` + `src/pbt_agents/pipeline.py`: run everything end to end in a Claude Code session with `/pbt-repair <mutant ids | tasks | sample>`. The skill chunks the mutants, runs the witnesses workflow, then the repair loop per chunk: `test` (properties on the current programs, vote, log, jobs) -> questions the vote cannot settle -> `repair.js` -> `repair evaluate` -> `adopt` (repairs that pass their checks, including the log, become current) -> `test` again, until no property fails, nothing can be repaired, or the iteration budget (`--max-iters`, default 3) runs out. It ends with a report.
+- `src/pbt_agents/private.py`: keeps canonical solutions and mutation details in a private file outside the project, so no agent is handed them (see docs/MUTATE.md).
+
